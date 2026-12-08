@@ -15,6 +15,7 @@ pub enum Lang {
 }
 
 /// Returns the language code (`"es"`/`"en"`) for a [`Lang`].
+#[cfg(test)]
 pub fn code(lang: Lang) -> &'static str {
     match lang {
         Lang::Es => "es",
@@ -145,11 +146,36 @@ static ES: std::sync::LazyLock<HashMap<&'static str, &'static str>> =
             ("sync.open", "Abrir"),
             ("sync.select_folder", "Seleccionar carpeta"),
             ("sync.config_saved", "Configuración guardada"),
+            ("sync.extra_folders", "Carpetas adicionales"),
+            (
+                "sync.extra_folders_desc",
+                "Pares bidireccionales adicionales sincronizados con subcarpetas de Google Drive",
+            ),
+            ("sync.extra_add", "Agregar carpeta"),
+            (
+                "sync.extra_empty",
+                "No hay carpetas adicionales configuradas",
+            ),
+            (
+                "sync.extra_remote_prompt",
+                "Carpeta remota en Google Drive (ej. Imagenes)",
+            ),
+            ("sync.extra_remove", "Quitar"),
+            ("sync.extra_cancel", "Cancelar"),
+            ("sync.extra_save", "Guardar"),
+            ("sync.extra_added", "Par de sincronización agregado"),
+            ("sync.extra_removed", "Par de sincronización eliminado"),
+            ("sync.finished_ok", "Sincronización completada"),
+            ("sync.finished_error", "Error de sincronización"),
             // Settings page
             ("settings.title", "Ajustes"),
             ("settings.general", "General"),
             ("settings.notifications", "Notificaciones"),
             ("settings.startup", "Iniciar con el sistema"),
+            (
+                "settings.start_hidden",
+                "Iniciar oculto, solo en la bandeja",
+            ),
             ("settings.nautilus", "Integrar en Nautilus"),
             ("settings.language", "Idioma"),
             ("settings.language_subtitle", "Idioma de la interfaz"),
@@ -222,6 +248,24 @@ static ES: std::sync::LazyLock<HashMap<&'static str, &'static str>> =
             // Widgets
             ("widget.cancel", "Cancelar"),
             ("widget.confirm", "Confirmar"),
+            // Sign-in dialog
+            ("signin.title", "Iniciar sesión en Google Drive"),
+            (
+                "signin.body",
+                "Todavía no hay una cuenta de Google Drive vinculada.\n\n\
+                 Haz clic en \"Iniciar sesión\" para abrir tu navegador y autorizar la app. \
+                 No necesitas usar la terminal.",
+            ),
+            ("signin.confirm", "Iniciar sesión"),
+            (
+                "signin.opening_browser",
+                "Abriendo navegador para iniciar sesión…",
+            ),
+            ("signin.success", "Sesión iniciada correctamente"),
+            (
+                "signin.failed",
+                "Error al iniciar sesión — vuelve a intentar desde el menú de bandeja",
+            ),
         ])
     });
 
@@ -308,11 +352,30 @@ static EN: std::sync::LazyLock<HashMap<&'static str, &'static str>> =
             ("sync.open", "Open"),
             ("sync.select_folder", "Select folder"),
             ("sync.config_saved", "Settings saved"),
+            ("sync.extra_folders", "Additional folders"),
+            (
+                "sync.extra_folders_desc",
+                "Additional bidirectional pairs synced with Google Drive subfolders",
+            ),
+            ("sync.extra_add", "Add folder"),
+            ("sync.extra_empty", "No additional folders configured"),
+            (
+                "sync.extra_remote_prompt",
+                "Remote folder in Google Drive (e.g. Photos)",
+            ),
+            ("sync.extra_remove", "Remove"),
+            ("sync.extra_cancel", "Cancel"),
+            ("sync.extra_save", "Save"),
+            ("sync.extra_added", "Sync pair added"),
+            ("sync.extra_removed", "Sync pair removed"),
+            ("sync.finished_ok", "Sync completed"),
+            ("sync.finished_error", "Sync error"),
             // Settings page
             ("settings.title", "Settings"),
             ("settings.general", "General"),
             ("settings.notifications", "Notifications"),
             ("settings.startup", "Start on system login"),
+            ("settings.start_hidden", "Start hidden, tray only"),
             ("settings.nautilus", "Integrate in Nautilus"),
             ("settings.language", "Language"),
             ("settings.language_subtitle", "Interface language"),
@@ -385,6 +448,21 @@ static EN: std::sync::LazyLock<HashMap<&'static str, &'static str>> =
             // Widgets
             ("widget.cancel", "Cancel"),
             ("widget.confirm", "Confirm"),
+            // Sign-in dialog
+            ("signin.title", "Sign in to Google Drive"),
+            (
+                "signin.body",
+                "No Google Drive account is linked yet.\n\n\
+                 Click \"Sign in\" to open your browser and authorize this app. \
+                 No terminal needed.",
+            ),
+            ("signin.confirm", "Sign in"),
+            ("signin.opening_browser", "Opening browser for sign-in…"),
+            ("signin.success", "Signed in successfully"),
+            (
+                "signin.failed",
+                "Sign-in failed — try again from the tray menu",
+            ),
         ])
     });
 

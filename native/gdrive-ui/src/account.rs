@@ -1,9 +1,4 @@
 //! Account page — linked account email, storage usage, and actions.
-//!
-//! Rust port of `gdrive/pages/account.py`. The `rclone` queries run on a
-//! background thread and marshal results back to the main loop via
-//! `glib::idle_add` (GTK widgets are `Send` but must be touched on the main
-//! thread, which `idle_add` guarantees).
 
 use adw::prelude::*;
 use gtk4 as gtk;
@@ -12,8 +7,10 @@ use crate::helpers::{format_size, open_url, rclone_about, rclone_user_email};
 use crate::i18n::{t, tf, Lang};
 
 /// The Account page widget.
+#[derive(Clone)]
 pub struct AccountPage {
     root: gtk::Box,
+    lang: Lang,
     email: gtk::Label,
     bar: gtk::ProgressBar,
     used: gtk::Label,
@@ -61,7 +58,7 @@ impl AccountPage {
         let email = gtk::Label::builder().xalign(0.0).build();
         email.set_markup(&format!(
             "<span size=\"large\" weight=\"bold\">{}</span>",
-            t(lang, "account.not_signed_in")
+            glib::markup_escape_text(t(lang, "account.not_signed_in"))
         ));
         email.add_css_class("dim-label");
         col.append(&email);
@@ -129,19 +126,19 @@ impl AccountPage {
 
         let page = AccountPage {
             root,
+            lang,
             email,
             bar,
             used,
             detail,
         };
 
-        // Refresh button re-runs the queries.
         {
-            let page = page.clone_refs();
-            refresh_btn.connect_clicked(move |_| page.refresh(lang));
+            let page_clone = page.clone();
+            refresh_btn.connect_clicked(move |_| page_clone.refresh());
         }
 
-        page.refresh(lang);
+        page.refresh();
 
         page
     }
@@ -152,16 +149,12 @@ impl AccountPage {
     }
 
     /// Runs the `rclone` queries off-thread and applies results on the main loop.
-    ///
-    /// GTK widgets are not `Send`, so the thread only computes plain data
-    /// (`Option<Value>`, `Option<String>`) and ships it back through an
-    /// `mpsc` channel; a `glib::idle_add_local` source on the main loop drains
-    /// the channel and updates the widgets.
-    fn refresh(&self, lang: Lang) {
+    pub fn refresh(&self) {
         let email = self.email.clone();
         let bar = self.bar.clone();
         let used = self.used.clone();
         let detail = self.detail.clone();
+        let lang = self.lang;
 
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -179,20 +172,8 @@ impl AccountPage {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
         });
     }
-
-    /// Returns clones of the mutable presentation widgets for `refresh`.
-    fn clone_refs(&self) -> AccountPage {
-        AccountPage {
-            root: self.root.clone(),
-            email: self.email.clone(),
-            bar: self.bar.clone(),
-            used: self.used.clone(),
-            detail: self.detail.clone(),
-        }
-    }
 }
 
-/// Applies the result of `rclone about`/`rclone user` to the presentation.
 fn apply_account(
     about: Option<serde_json::Value>,
     user_email: Option<String>,
@@ -203,11 +184,14 @@ fn apply_account(
     detail: &gtk::Label,
 ) {
     if let Some(e) = user_email {
-        email.set_markup(&format!("<span size=\"large\" weight=\"bold\">{e}</span>"));
+        email.set_markup(&format!(
+            "<span size=\"large\" weight=\"bold\">{}</span>",
+            glib::markup_escape_text(&e)
+        ));
     } else if about.is_some() {
         email.set_markup(&format!(
             "<span size=\"large\" weight=\"bold\">{}</span>",
-            t(lang, "account.google_drive_account")
+            glib::markup_escape_text(t(lang, "account.google_drive_account"))
         ));
     }
 
@@ -221,9 +205,9 @@ fn apply_account(
 
     let (mut used_bytes, mut total_bytes) = (0u64, 0u64);
     if let Some(totals) = about.get("totals").and_then(|v| v.as_array()) {
-        for t in totals {
-            used_bytes += t.get("used").and_then(|v| v.as_u64()).unwrap_or(0);
-            total_bytes += t.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+        for item in totals {
+            used_bytes += item.get("used").and_then(|v| v.as_u64()).unwrap_or(0);
+            total_bytes += item.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
         }
     }
 
@@ -231,22 +215,26 @@ fn apply_account(
         let frac = used_bytes as f64 / total_bytes as f64;
         bar.set_fraction(frac);
         bar.set_text(Some(&format!("{:.1}%", frac * 100.0)));
-        used.set_text(&tf(
-            lang,
-            "account.storage_used",
-            &[
-                ("used", &format_size(used_bytes)),
-                ("total", &format_size(total_bytes)),
-            ],
+        used.set_markup(&format!(
+            "<span size=\"large\">{}</span>",
+            glib::markup_escape_text(&tf(
+                lang,
+                "account.storage_used",
+                &[
+                    ("used", &format_size(used_bytes)),
+                    ("total", &format_size(total_bytes)),
+                ],
+            ))
         ));
+        detail.set_text("");
     } else {
         bar.set_fraction(0.0);
         bar.set_text(Some("∞"));
         used.set_text(t(lang, "account.no_limit"));
+        detail.set_text("");
     }
 }
 
-/// Creates a small symbolic icon image for an `ActionRow` prefix.
 fn info_icon(name: &str) -> gtk::Image {
     gtk::Image::from_icon_name(name)
 }

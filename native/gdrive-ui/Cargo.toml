@@ -1,8 +1,8 @@
 [package]
 name = "gdrive-ui"
-version = "2.0.0-alpha.1"
+version = "2.0.0"
 edition = "2021"
-description = "GDrive native GTK4/libadwaita UI (Rust port of the Python window)."
+description = "GDrive native GTK4/libadwaita UI."
 license = "MIT"
 
 [[bin]]
@@ -10,18 +10,24 @@ name = "gdrive-ui"
 path = "src/main.rs"
 
 [dependencies]
-# GTK4 + libadwaita (native widgets, same look-and-feel as the Python UI).
-gtk4 = "0.11"
+# GTK4 + libadwaita (native widgets).
+gtk4 = { version = "0.11", features = ["v4_10"] }
 # v1_4 exposes `ToolbarView` (used by the shell); higher features are enabled
 # on demand as later phases need newer libadwaita widgets.
 adw = { package = "libadwaita", version = "0.9", features = ["v1_4"] }
 # GLib main loop + GIO D-Bus client (idiomatic GTK approach, no async runtime).
 glib = "0.22"
 gio = "0.22"
-# JSON parsing for `rclone about --json` (Account page).
+# JSON & typed SyncPair serialization.
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Typed errors (same convention as gdrive-core).
 thiserror = "2"
+# Pure-Rust ZIP archive writer for log export.
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 # Project lints (same rules as gdrive-core). See rust-best-practices.
 [lints.rust]

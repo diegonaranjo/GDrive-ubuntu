@@ -1,8 +1,8 @@
 //! Selective sync page — choose which remote folders to sync.
 //!
-//! Rust port of `gdrive/pages/selective.py`. Lists the remote's top-level
-//! directories (`rclone lsd`) with a switch per folder; toggling persists the
-//! selection to `settings.json` (`selected_folders`).
+//! Lists the remote's top-level directories (`rclone lsd`) with a switch per
+//! folder; toggling persists `selected_folders` and pushes the update to the
+//! daemon over D-Bus.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -12,7 +12,8 @@ use adw::prelude::*;
 use gtk4 as gtk;
 
 use crate::config::{load_config, save_config, selected_folders, set_selected_folders};
-use crate::helpers::{rclone_lsd, RCLONE_REMOTE};
+use crate::dbus_client::DaemonClient;
+use crate::helpers::{rclone_lsd, rclone_remote};
 use crate::i18n::{t, Lang};
 
 /// The Selective sync page widget.
@@ -23,7 +24,7 @@ pub struct SelectiveSyncPage {
 
 impl SelectiveSyncPage {
     /// Builds the page and triggers an initial folder listing.
-    pub fn new(lang: Lang) -> Self {
+    pub fn new(client: DaemonClient, lang: Lang) -> Self {
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .spacing(0)
@@ -66,7 +67,6 @@ impl SelectiveSyncPage {
             .build();
         scroll.set_child(Some(&list));
 
-        // Load the current selection from config.
         let cfg = load_config();
         let mut selected = HashMap::new();
         for f in selected_folders(&cfg) {
@@ -76,16 +76,21 @@ impl SelectiveSyncPage {
 
         let page = SelectiveSyncPage { root, list };
 
-        // Refresh button relists folders.
         {
             let page_list = page.list.clone();
             let page_selected = selected.clone();
+            let page_client = client.clone();
             refresh_btn.connect_clicked(move |_| {
-                trigger_listing(page_list.clone(), page_selected.clone(), lang);
+                trigger_listing(
+                    page_list.clone(),
+                    page_selected.clone(),
+                    page_client.clone(),
+                    lang,
+                );
             });
         }
 
-        trigger_listing(page.list.clone(), selected, lang);
+        trigger_listing(page.list.clone(), selected, client, lang);
 
         page
     }
@@ -96,27 +101,32 @@ impl SelectiveSyncPage {
     }
 }
 
-/// Persists the current `selected` map to `settings.json`.
-fn persist_selection(selected: &HashMap<String, bool>) {
+fn persist_selection(selected: &HashMap<String, bool>, client: &DaemonClient) {
     let mut cfg = load_config();
-    let folders: Vec<String> = selected
+    let mut folders: Vec<String> = selected
         .iter()
         .filter(|(_, on)| **on)
         .map(|(name, _)| name.clone())
         .collect();
+    folders.sort();
     set_selected_folders(&mut cfg, &folders);
     save_config(&cfg);
+    if let Ok(json) = serde_json::to_string(&folders) {
+        let mut changes = HashMap::new();
+        changes.insert("selected_folders".to_string(), json);
+        let _ = client.update_config(changes);
+    }
 }
 
-/// Lists remote folders off-thread and applies them on the main loop.
-///
-/// GTK widgets and `Rc` are not `Send`, so the thread only computes the plain
-/// `Vec<String>` of folders and ships it back through an `mpsc` channel; a
-/// `glib::idle_add_local` source drains it and builds the rows on the main loop.
-fn trigger_listing(list: gtk::ListBox, selected: Rc<RefCell<HashMap<String, bool>>>, lang: Lang) {
+fn trigger_listing(
+    list: gtk::ListBox,
+    selected: Rc<RefCell<HashMap<String, bool>>>,
+    client: DaemonClient,
+    lang: Lang,
+) {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let dirs = rclone_lsd(RCLONE_REMOTE);
+        let dirs = rclone_lsd(&rclone_remote());
         let _ = tx.send(dirs);
     });
 
@@ -143,11 +153,12 @@ fn trigger_listing(list: gtk::ListBox, selected: Rc<RefCell<HashMap<String, bool
                 .valign(gtk::Align::Center)
                 .build();
             let selected = selected.clone();
+            let client = client.clone();
             let dir_clone = dir.clone();
             sw.connect_active_notify(move |switch| {
                 let active = switch.is_active();
                 selected.borrow_mut().insert(dir_clone.clone(), active);
-                persist_selection(&selected.borrow());
+                persist_selection(&selected.borrow(), &client);
             });
             row.add_suffix(&sw);
             list.append(&row);
@@ -156,7 +167,6 @@ fn trigger_listing(list: gtk::ListBox, selected: Rc<RefCell<HashMap<String, bool
     });
 }
 
-/// Returns the row shown when the remote has no folders.
 fn no_folders_row(lang: Lang) -> adw::ActionRow {
     adw::ActionRow::builder()
         .title(t(lang, "selective.no_folders"))

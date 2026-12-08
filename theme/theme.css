@@ -53,9 +53,13 @@
     box-shadow: 0 0 0 6px alpha(currentColor, 0.10),
                 0 0 0 14px alpha(currentColor, 0.05);
 }
+.status-badge.idle    { color: @gdrive_idle; }
 .status-badge.syncing {
+    color: @gdrive_sync;
     animation: pulse 1.6s ease-in-out infinite;
 }
+.status-badge.paused  { color: @gdrive_paused; }
+.status-badge.error   { color: @gdrive_error; }
 
 @keyframes pulse {
     0%   { box-shadow: 0 0 0 4px alpha(currentColor, 0.18); }

@@ -1,29 +1,58 @@
 //! Configuration: load/save `~/.config/gdrive/settings.json`.
 //!
-//! Rust port of the relevant parts of `gdrive/config.py`. The full default
-//! schema (mirroring `DEFAULTS`) powers the Synchronization and Settings pages;
-//! typed getters/setters wrap the JSON object for ergonomic use.
+//! Honors `GDRIVE_CONFIG_DIR` so tests and sandboxes can point the UI at an
+//! isolated directory (matching `gdrive-core`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Returns the GDrive config directory (`~/.config/gdrive`).
-pub fn config_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").expect("HOME is not set");
-    PathBuf::from(home).join(".config").join("gdrive")
+/// Additional synchronization pair mapping a local directory to a remote subpath.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SyncPair {
+    /// Local directory path.
+    pub local_path: String,
+    /// Remote path on the rclone remote (e.g. `gdrive:Photos`).
+    pub remote_path: String,
+    /// Whether this pair participates in synchronization.
+    pub enabled: bool,
 }
 
-/// Returns the settings file path (`~/.config/gdrive/settings.json`).
+impl Default for SyncPair {
+    fn default() -> Self {
+        SyncPair {
+            local_path: String::new(),
+            remote_path: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+/// Returns the GDrive config directory (`GDRIVE_CONFIG_DIR` or `~/.config/gdrive`).
+pub fn config_dir() -> PathBuf {
+    match std::env::var_os("GDRIVE_CONFIG_DIR") {
+        Some(p) if !p.is_empty() => PathBuf::from(p),
+        _ => match std::env::var_os("HOME") {
+            Some(h) => PathBuf::from(h).join(".config").join("gdrive"),
+            None => PathBuf::from(".config").join("gdrive"),
+        },
+    }
+}
+
+/// Returns the settings file path (`settings.json`).
 pub fn config_file() -> PathBuf {
     config_dir().join("settings.json")
 }
 
 /// The default sync directory (`~/GoogleDrive`).
 pub fn sync_dir_default() -> PathBuf {
-    let home = std::env::var_os("HOME").expect("HOME is not set");
-    PathBuf::from(home).join("GoogleDrive")
+    match std::env::var_os("HOME") {
+        Some(h) => PathBuf::from(h).join("GoogleDrive"),
+        None => PathBuf::from("GoogleDrive"),
+    }
 }
 
 /// Loads the config as a JSON object, merging defaults for missing keys.
@@ -45,12 +74,16 @@ pub fn load_config() -> HashMap<String, Value> {
     map
 }
 
-/// Persists the config object to `settings.json`.
+/// Persists the config object atomically to `settings.json`.
 pub fn save_config(map: &HashMap<String, Value>) {
     let dir = config_dir();
     let _ = std::fs::create_dir_all(&dir);
+    let path = config_file();
+    let tmp = path.with_extension("json.tmp");
     if let Ok(text) = serde_json::to_string_pretty(map) {
-        let _ = std::fs::write(config_file(), text);
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
     }
 }
 
@@ -105,7 +138,22 @@ pub fn set_selected_folders(map: &mut HashMap<String, Value>, folders: &[String]
     map.insert("selected_folders".to_string(), Value::Array(arr));
 }
 
-/// The default config, mirroring `DEFAULTS` in `gdrive/config.py`.
+/// Returns the configured additional synchronization pairs.
+pub fn sync_pairs(map: &HashMap<String, Value>) -> Vec<SyncPair> {
+    map.get("sync_pairs")
+        .and_then(|v| serde_json::from_value::<Vec<SyncPair>>(v.clone()).ok())
+        .unwrap_or_default()
+}
+
+/// Sets the additional synchronization pairs in the config map.
+pub fn set_sync_pairs(map: &mut HashMap<String, Value>, pairs: &[SyncPair]) {
+    if let Ok(val) = serde_json::to_value(pairs) {
+        map.insert("sync_pairs".to_string(), val);
+    }
+}
+
+/// The default config, matching `gdrive-core`'s `Config::default()` plus UI
+/// preferences.
 pub fn defaults() -> HashMap<String, Value> {
     let mut m = HashMap::new();
     set_string(
@@ -113,6 +161,7 @@ pub fn defaults() -> HashMap<String, Value> {
         "sync_dir",
         &sync_dir_default().display().to_string(),
     );
+    set_sync_pairs(&mut m, &[]);
     set_string(&mut m, "sync_interval", "manual");
     set_bool(&mut m, "watch_changes", false);
     set_bool(&mut m, "paused", false);
@@ -140,6 +189,7 @@ pub fn defaults() -> HashMap<String, Value> {
     set_string(&mut m, "sync_mode", "mirror");
     set_bool(&mut m, "notifications_enabled", true);
     set_bool(&mut m, "launch_on_startup", true);
+    set_bool(&mut m, "start_hidden", true);
     set_bool(&mut m, "show_in_file_manager", true);
     set_bool(&mut m, "proxy_enabled", false);
     set_string(&mut m, "proxy_url", "");
@@ -157,12 +207,17 @@ pub fn defaults() -> HashMap<String, Value> {
     set_string(&mut m, "language", "es");
     set_u64(&mut m, "window_width", 1000);
     set_u64(&mut m, "window_height", 700);
+    set_string(&mut m, "last_sync", "");
+    set_bool(&mut m, "last_sync_ok", false);
     m
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static CFG_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn selected_folders_parses_array() {
@@ -174,6 +229,18 @@ mod tests {
     #[test]
     fn selected_folders_empty_when_unset() {
         assert!(selected_folders(&HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn sync_pairs_roundtrip() {
+        let mut m = HashMap::new();
+        let pairs = vec![SyncPair {
+            local_path: "/tmp/music".into(),
+            remote_path: "gdrive:Music".into(),
+            enabled: true,
+        }];
+        set_sync_pairs(&mut m, &pairs);
+        assert_eq!(sync_pairs(&m), pairs);
     }
 
     #[test]
@@ -189,6 +256,24 @@ mod tests {
         let d = defaults();
         assert_eq!(get_string(&d, "sync_mode"), "mirror");
         assert!(get_bool(&d, "skip_hidden"));
+        assert!(get_bool(&d, "start_hidden"));
+        assert!(sync_pairs(&d).is_empty());
         assert_eq!(get_u64(&d, "num_threads"), 8);
+    }
+
+    #[test]
+    fn load_and_save_honor_gdrive_config_dir() {
+        let _g = CFG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::TempDir::new().unwrap();
+        std::env::set_var("GDRIVE_CONFIG_DIR", dir.path());
+
+        let mut cfg = load_config();
+        set_string(&mut cfg, "language", "en");
+        save_config(&cfg);
+        assert!(dir.path().join("settings.json").exists());
+
+        let reloaded = load_config();
+        assert_eq!(get_string(&reloaded, "language"), "en");
+        std::env::remove_var("GDRIVE_CONFIG_DIR");
     }
 }

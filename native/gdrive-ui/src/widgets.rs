@@ -1,9 +1,11 @@
-//! Reusable widgets (GTK4/libadwaita), Rust ports of `gdrive/widgets.py`.
+//! Reusable widgets (GTK4/libadwaita).
 
 use adw::prelude::*;
 use gtk4 as gtk;
 
-/// Status badge colors, mirroring `STATUS_BADGE_COLORS` in `widgets.py`.
+use crate::i18n::{t, Lang};
+
+/// Status badge colors (official Google Drive palette).
 const STATUS_BADGE_COLORS: [(&str, &str); 5] = [
     ("idle", "#1E8E3E"),
     ("syncing", "#1A73E8"),
@@ -21,10 +23,80 @@ const STATUS_ICONS: [(&str, &str); 5] = [
     ("unknown", "dialog-information-symbolic"),
 ];
 
+/// Sidebar navigation button with an icon, label, and optional status dot.
+#[derive(Clone)]
+pub struct SidebarButton {
+    /// Underlying clickable button.
+    pub button: gtk::Button,
+    dot: gtk::Box,
+}
+
+impl SidebarButton {
+    /// Creates a sidebar navigation button.
+    pub fn new(label: &str, icon_name: &str) -> Self {
+        let button = gtk::Button::builder()
+            .css_classes(["sidebar-item", "flat"])
+            .halign(gtk::Align::Fill)
+            .build();
+
+        let content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(12)
+            .margin_start(8)
+            .margin_end(8)
+            .margin_top(4)
+            .margin_bottom(4)
+            .build();
+        button.set_child(Some(&content));
+
+        let icon = gtk::Image::from_icon_name(icon_name);
+        icon.set_pixel_size(20);
+        content.append(&icon);
+
+        let lbl = gtk::Label::builder()
+            .label(label)
+            .hexpand(true)
+            .xalign(0.0)
+            .build();
+        content.append(&lbl);
+
+        let dot = gtk::Box::builder()
+            .css_classes(["status-dot"])
+            .width_request(8)
+            .height_request(8)
+            .valign(gtk::Align::Center)
+            .halign(gtk::Align::End)
+            .visible(false)
+            .build();
+        content.append(&dot);
+
+        SidebarButton { button, dot }
+    }
+
+    /// Marks this button as the active navigation item.
+    pub fn set_active(&self, active: bool) {
+        if active {
+            self.button.add_css_class("active");
+        } else {
+            self.button.remove_css_class("active");
+        }
+    }
+
+    /// Updates the colored status dot on this sidebar item.
+    pub fn set_badge_status(&self, status: &str) {
+        for (s, _) in STATUS_BADGE_COLORS {
+            if s != "unknown" {
+                self.dot.remove_css_class(s);
+            }
+        }
+        if status != "unknown" {
+            self.dot.add_css_class(status);
+        }
+        self.dot.set_visible(true);
+    }
+}
+
 /// Circular status badge shown at the top of the Status page.
-///
-/// A `Gtk::Box` wrapping a 48px `Gtk::Image`, tinted and animated via CSS
-/// (`status-badge` + per-state classes), identical to the Python `StatusBadge`.
 #[derive(Clone)]
 pub struct StatusBadge {
     container: gtk::Box,
@@ -54,10 +126,6 @@ impl StatusBadge {
 
     /// Applies the state: tint color + icon + CSS class.
     pub fn set_status(&self, status: &str) {
-        let color = STATUS_BADGE_COLORS
-            .iter()
-            .find(|(s, _)| *s == status)
-            .map_or("#888888", |(_, c)| c);
         let icon = STATUS_ICONS
             .iter()
             .find(|(s, _)| *s == status)
@@ -69,18 +137,9 @@ impl StatusBadge {
                 self.container.remove_css_class(s);
             }
         }
-        // Every real state gets its own class; "unknown" is not emitted.
         if status != "unknown" {
             self.container.add_css_class(status);
         }
-
-        // Tint via an inline CSS provider (mirrors the Python approach).
-        let css = format!(".status-badge {{ color: {color}; }}");
-        let provider = gtk::CssProvider::new();
-        provider.load_from_data(&css);
-        self.icon
-            .style_context()
-            .add_provider(&provider, gtk::STYLE_PROVIDER_PRIORITY_USER);
 
         self.icon.set_icon_name(Some(icon));
     }
@@ -90,4 +149,45 @@ impl Default for StatusBadge {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Shows a modal `adw::MessageDialog` and runs `on_confirm` when accepted.
+pub fn show_confirm_dialog<F>(
+    parent: Option<&gtk::Window>,
+    lang: Lang,
+    title: &str,
+    body: &str,
+    confirm_label: Option<&str>,
+    destructive: bool,
+    on_confirm: F,
+) where
+    F: Fn() + 'static,
+{
+    let confirm = confirm_label.unwrap_or_else(|| t(lang, "widget.confirm"));
+    let dlg = adw::MessageDialog::builder()
+        .modal(true)
+        .heading(title)
+        .body(body)
+        .build();
+    if let Some(p) = parent {
+        dlg.set_transient_for(Some(p));
+    }
+    dlg.add_response("cancel", t(lang, "widget.cancel"));
+    dlg.add_response("confirm", confirm);
+    dlg.set_response_appearance(
+        "confirm",
+        if destructive {
+            adw::ResponseAppearance::Destructive
+        } else {
+            adw::ResponseAppearance::Suggested
+        },
+    );
+    dlg.set_default_response(Some("cancel"));
+    dlg.set_close_response("cancel");
+    dlg.connect_response(None, move |_dialog, response| {
+        if response == "confirm" {
+            on_confirm();
+        }
+    });
+    dlg.present();
 }

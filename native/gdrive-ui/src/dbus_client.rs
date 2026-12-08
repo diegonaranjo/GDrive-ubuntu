@@ -51,6 +51,18 @@ pub struct Status {
     pub version: String,
     /// Human-readable last sync timestamp (empty = never).
     pub last_sync: String,
+    /// Whether the last sync succeeded.
+    pub last_sync_ok: bool,
+    /// Number of files transferred or updated in the current/last sync.
+    pub files_synced: String,
+    /// Number of errors observed in the current/last sync.
+    pub errors: String,
+    /// Bytes transferred in the active sync.
+    pub transferred: u64,
+    /// Expected total bytes in the active sync.
+    pub total: u64,
+    /// Current transfer speed text.
+    pub speed: String,
 }
 
 /// A single live signal subscription (kept to prevent it being dropped).
@@ -75,7 +87,6 @@ impl DaemonClient {
     }
 
     /// Returns `true` if the daemon owns its well-known name.
-    #[allow(dead_code)] // used by the Settings page in a later phase
     pub fn is_available(&self) -> bool {
         self.call(
             "org.freedesktop.DBus",
@@ -119,7 +130,6 @@ impl DaemonClient {
     }
 
     /// Pushes configuration keys via `UpdateConfig`. Returns `true` if changed.
-    #[allow(dead_code)] // used by the Sync/Settings pages in a later phase
     pub fn update_config(&self, changes: HashMap<String, String>) -> Result<bool> {
         let reply = self.call_daemon("UpdateConfig", Some(&changes.to_variant()))?;
         reply
@@ -222,7 +232,7 @@ impl DaemonClient {
 
 impl Status {
     /// Parses a `GetStatus` reply (`a{ss}`) into a [`Status`].
-    fn from_map(map: HashMap<String, String>) -> Self {
+    pub fn from_map(map: HashMap<String, String>) -> Self {
         Status {
             state: map.get("status").cloned().unwrap_or_else(|| "idle".into()),
             paused: map.get("paused").is_some_and(|v| v == "true"),
@@ -231,6 +241,21 @@ impl Status {
                 .cloned()
                 .unwrap_or_else(|| "unknown".into()),
             last_sync: map.get("last_sync").cloned().unwrap_or_default(),
+            last_sync_ok: map.get("last_sync_ok").is_some_and(|v| v == "true"),
+            files_synced: map
+                .get("files_synced")
+                .cloned()
+                .unwrap_or_else(|| "—".into()),
+            errors: map.get("errors").cloned().unwrap_or_else(|| "0".into()),
+            transferred: map
+                .get("transferred")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0),
+            total: map
+                .get("total")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0),
+            speed: map.get("speed").cloned().unwrap_or_default(),
         }
     }
 }
@@ -269,11 +294,21 @@ mod tests {
         m.insert("paused".to_string(), "false".to_string());
         m.insert("version".to_string(), "1.0.0".to_string());
         m.insert("last_sync".to_string(), "today".to_string());
+        m.insert("files_synced".to_string(), "42".to_string());
+        m.insert("errors".to_string(), "1".to_string());
+        m.insert("transferred".to_string(), "1024".to_string());
+        m.insert("total".to_string(), "2048".to_string());
+        m.insert("speed".to_string(), "1.5 MiB/s".to_string());
         let s = Status::from_map(m);
         assert_eq!(s.state, "syncing");
         assert!(!s.paused);
         assert_eq!(s.version, "1.0.0");
         assert_eq!(s.last_sync, "today");
+        assert_eq!(s.files_synced, "42");
+        assert_eq!(s.errors, "1");
+        assert_eq!(s.transferred, 1024);
+        assert_eq!(s.total, 2048);
+        assert_eq!(s.speed, "1.5 MiB/s");
     }
 
     #[test]
