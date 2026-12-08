@@ -14,6 +14,28 @@ use crate::error::{Error, Result};
 /// Configuration subdirectory (relative to `$HOME`).
 pub const CONFIG_DIR: &str = ".config/gdrive";
 
+/// Additional synchronization pair mapping a local directory to a remote subpath.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SyncPair {
+    /// Local absolute directory path.
+    pub local_path: String,
+    /// Remote path on the rclone remote (e.g. `gdrive:Photos` or `Photos`).
+    pub remote_path: String,
+    /// Whether this pair participates in synchronization.
+    pub enabled: bool,
+}
+
+impl Default for SyncPair {
+    fn default() -> Self {
+        SyncPair {
+            local_path: String::new(),
+            remote_path: String::new(),
+            enabled: true,
+        }
+    }
+}
+
 /// Complete configuration. Default values are applied when deserializing
 /// (missing fields use `#[serde(default)]`), so an old file
 /// is always completed with current defaults.
@@ -22,6 +44,8 @@ pub const CONFIG_DIR: &str = ".config/gdrive";
 pub struct Config {
     /// Local synchronization folder (absolute or relative path).
     pub sync_dir: String,
+    /// Additional bidirectional synchronization pairs (`local_path` ↔ `remote_path`).
+    pub sync_pairs: Vec<SyncPair>,
     /// Automatic sync interval (`manual`, `5min`, `15min`, `30min`, `1hr`).
     pub sync_interval: String,
     /// `true` if real-time change detection (inotify watcher on
@@ -90,6 +114,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             sync_dir: sync_dir_default().to_string_lossy().to_string(),
+            sync_pairs: vec![],
             sync_interval: "manual".into(),
             watch_changes: false,
             paused: false,

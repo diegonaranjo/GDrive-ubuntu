@@ -5,7 +5,7 @@
 //! instead of being hardcoded to a concrete path on the author's disk.
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,17 @@ pub struct SyncEngine {
     pub config: Config,
 }
 
+/// A resolved synchronization pair ready for `rclone bisync`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPair {
+    /// Normalized rclone remote path (e.g. `gdrive:` or `gdrive:Photos`).
+    pub remote: String,
+    /// Local directory path.
+    pub local_dir: PathBuf,
+    /// `true` for the primary `sync_dir` pair, `false` for extra `sync_pairs`.
+    pub is_primary: bool,
+}
+
 /// Result of a completed synchronization.
 #[derive(Debug, Clone)]
 pub struct SyncOutcome {
@@ -80,13 +91,48 @@ impl SyncEngine {
         SyncEngine { config }
     }
 
-    /// Builds the `rclone bisync` command applying the configuration fully
-    /// (unlike the Python version, which ignored most settings).
+    /// Returns all active synchronization pairs: the primary `sync_dir` pair
+    /// followed by every enabled, non-empty entry in `config.sync_pairs`.
+    pub fn effective_pairs(&self) -> Vec<ResolvedPair> {
+        let base_remote = rclone_remote();
+        let mut pairs = vec![ResolvedPair {
+            remote: normalize_remote_path(&base_remote, &base_remote),
+            local_dir: self.sync_dir(),
+            is_primary: true,
+        }];
+        for p in &self.config.sync_pairs {
+            let local = p.local_path.trim();
+            let remote = p.remote_path.trim();
+            if !p.enabled || local.is_empty() || remote.is_empty() {
+                continue;
+            }
+            pairs.push(ResolvedPair {
+                remote: normalize_remote_path(&base_remote, remote),
+                local_dir: PathBuf::from(local),
+                is_primary: false,
+            });
+        }
+        pairs
+    }
+
+    /// Builds the `rclone bisync` command for the primary pair, applying the
+    /// configuration fully (including automatic exclusions for sibling pairs).
     pub fn build_cmd(&self) -> (Vec<String>, PathBuf) {
-        let sync_dir = self.sync_dir();
+        let pairs = self.effective_pairs();
+        let all_remotes: Vec<String> = pairs.iter().map(|p| p.remote.clone()).collect();
+        self.build_cmd_for_pair(&pairs[0], &all_remotes)
+    }
+
+    /// Builds the `rclone bisync` command for a specific [`ResolvedPair`].
+    pub fn build_cmd_for_pair(
+        &self,
+        pair: &ResolvedPair,
+        all_remotes: &[String],
+    ) -> (Vec<String>, PathBuf) {
+        let sync_dir = pair.local_dir.clone();
         let mut cmd: Vec<String> = vec!["rclone".into(), "bisync".into()];
 
-        cmd.push(rclone_remote());
+        cmd.push(pair.remote.clone());
         cmd.push(sync_dir.to_string_lossy().to_string());
 
         // Seed the listings only the first time for this pair. Careful: bare
@@ -94,7 +140,7 @@ impl SyncEngine {
         // remote, so an implicit resync replaces the local files with the ones
         // from Drive even when the local ones are newer. `newer` lets the most
         // recently modified copy win, which is what the user expects.
-        if !self.has_list_files() {
+        if !self.has_list_files_for(&pair.remote, &sync_dir) {
             cmd.push("--resync".into());
             cmd.push("--resync-mode".into());
             cmd.push("newer".into());
@@ -107,18 +153,32 @@ impl SyncEngine {
         cmd.push("--recover".into());
         cmd.push("--resilient".into());
 
+        // Stop cleanly if Google Drive's 750 GB/day upload quota is reached
+        // instead of hammering the API with 403 retries.
+        cmd.push("--drive-stop-on-upload-limit".into());
+
         // Conflict = the file changed on both sides since the last sync. Without
         // this bisync aborts the run and leaves the state demanding `--resync`.
         // The loser is not deleted: rclone renames it (`--conflict-loser num`).
         cmd.push("--conflict-resolve".into());
         cmd.push(self.conflict_resolution().to_string());
 
-        // Apply `sync_mode`: `selective` restricts the synchronization to the
+        // Apply `sync_mode`: `selective` restricts the primary pair to the
         // selected folders (`selected_folders`), adding `--include` to limit
         // the tree to those paths (and their descendants).
-        for inc in self.selective_includes() {
-            cmd.push("--include".into());
-            cmd.push(inc);
+        if pair.is_primary {
+            for inc in self.selective_includes() {
+                cmd.push("--include".into());
+                cmd.push(inc);
+            }
+        }
+
+        // Exclude remote subpaths already owned by other active pairs so a
+        // parent pair (e.g. `gdrive:`) never downloads child pairs into its
+        // own local directory.
+        for exc in sibling_excludes(&pair.remote, all_remotes) {
+            cmd.push("--exclude".into());
+            cmd.push(exc);
         }
 
         // `-v` is not decorative: without verbosity rclone **does not emit a
@@ -175,7 +235,72 @@ impl SyncEngine {
     /// Like [`run`](Self::run), but invokes a callback for each line of rclone
     /// output with its parsed progress `(transferred, total)` and speed. This
     /// lets the daemon forward the progress to the UI in real time.
+    ///
+    /// Runs every active pair in [`Self::effective_pairs`] sequentially. If a
+    /// pair fails (for example, hitting Google Drive's daily upload quota),
+    /// remaining independent pairs still run and the combined outcome reports
+    /// any failure.
     pub fn run_with_callback<F>(&self, mut on_line: F) -> Result<SyncOutcome>
+    where
+        F: FnMut(&str, u64, u64, Option<&str>),
+    {
+        let pairs = self.effective_pairs();
+        let all_remotes: Vec<String> = pairs.iter().map(|p| p.remote.clone()).collect();
+
+        if pairs.len() == 1 {
+            return self.run_pair(&pairs[0], &all_remotes, &mut on_line);
+        }
+
+        let mut all_ok = true;
+        let mut total_transferred = 0u64;
+        let mut total_expected = 0u64;
+        let mut failures: Vec<String> = Vec::new();
+
+        for pair in &pairs {
+            match self.run_pair(pair, &all_remotes, &mut on_line) {
+                Ok(outcome) => {
+                    total_transferred = total_transferred.saturating_add(outcome.transferred);
+                    total_expected = total_expected.saturating_add(outcome.total);
+                    if !outcome.ok {
+                        all_ok = false;
+                        failures.push(format!("{}: {}", pair.remote, outcome.message));
+                    }
+                }
+                Err(e) => {
+                    all_ok = false;
+                    failures.push(format!("{}: {}", pair.remote, e.message()));
+                    log_write(
+                        &self.config,
+                        Level::Error,
+                        "Sync",
+                        &format!("{}: {}", pair.remote, e.message()),
+                        true,
+                    );
+                }
+            }
+        }
+
+        let message = if all_ok {
+            crate::i18n::t("sync_manager.completed")
+        } else {
+            failures.join(" | ")
+        };
+
+        Ok(SyncOutcome {
+            ok: all_ok,
+            message,
+            transferred: total_transferred,
+            total: total_expected,
+        })
+    }
+
+    /// Runs `rclone bisync` for a single resolved pair.
+    fn run_pair<F>(
+        &self,
+        pair: &ResolvedPair,
+        all_remotes: &[String],
+        on_line: &mut F,
+    ) -> Result<SyncOutcome>
     where
         F: FnMut(&str, u64, u64, Option<&str>),
     {
@@ -183,11 +308,11 @@ impl SyncEngine {
             &self.config,
             Level::Info,
             "Sync",
-            &crate::i18n::t("sync_manager.starting"),
+            &format!("{} ({})", crate::i18n::t("sync_manager.starting"), pair.remote),
             true,
         );
 
-        let (cmd, sync_dir) = self.build_cmd();
+        let (cmd, sync_dir) = self.build_cmd_for_pair(pair, all_remotes);
         std::fs::create_dir_all(&sync_dir)?;
 
         log_write(
@@ -199,7 +324,7 @@ impl SyncEngine {
         );
 
         // Clear an orphaned lock if rclone bisync is no longer running.
-        self.clear_orphan_lock();
+        self.clear_orphan_lock_for(&pair.remote, &sync_dir);
 
         let mut child = Command::new("rclone")
             .args(&cmd[1..])
@@ -404,7 +529,8 @@ impl SyncEngine {
         }
     }
 
-    /// Prefix with which rclone bisync names its listings and its lock.
+    /// Prefix with which rclone bisync names its listings and its lock for the
+    /// primary pair.
     ///
     /// It is `{side1}..{side2}`, where each side is the `remote:path` token
     /// sanitized the way rclone does. Verified against rclone v1.74 with three
@@ -412,26 +538,43 @@ impl SyncEngine {
     /// `gdrive:` + `/home/usuario/GoogleDrive` →
     /// `gdrive_..home_usuario_GoogleDrive`.
     pub fn bisync_prefix(&self) -> String {
-        let path1 = rclone_remote();
-        let path2 = self.sync_dir().to_string_lossy().to_string();
-        format!("{}..{}", sanitize_side(&path1), sanitize_side(&path2))
+        Self::bisync_prefix_for(&rclone_remote(), &self.sync_dir())
     }
 
-    /// `true` if a **usable** bisync baseline exists for this pair.
+    /// Prefix with which rclone bisync names its listings and its lock for an
+    /// arbitrary `(remote, local_dir)` pair.
+    pub fn bisync_prefix_for(remote: &str, local_dir: &Path) -> String {
+        let path2 = local_dir.to_string_lossy();
+        format!("{}..{}", sanitize_side(remote), sanitize_side(&path2))
+    }
+
+    /// `true` if a **usable** bisync baseline exists for the primary pair.
     ///
     /// Having the files there is not enough: a listing aborted halfway leaves
     /// a `.lst` with only the header line, and treating it as a baseline is
     /// what made bisync declare every file a conflict and demand a `--resync`.
     /// At least one real entry per side is required.
     pub fn has_list_files(&self) -> bool {
-        let prefix = self.bisync_prefix();
+        self.has_list_files_for(&rclone_remote(), &self.sync_dir())
+    }
+
+    /// `true` if a **usable** bisync baseline exists for `(remote, local_dir)`.
+    pub fn has_list_files_for(&self, remote: &str, local_dir: &Path) -> bool {
+        let prefix = Self::bisync_prefix_for(remote, local_dir);
         let dir = bisync_cache_dir();
         ["path1", "path2"]
             .iter()
             .all(|side| seeded_list(&dir.join(format!("{prefix}.{side}.lst"))))
     }
 
-    /// Removes the lock (orphaned lock) if the process that created it is gone.
+    /// Removes the lock (orphaned lock) for the primary pair if the process
+    /// that created it is gone.
+    pub fn clear_orphan_lock(&self) {
+        self.clear_orphan_lock_for(&rclone_remote(), &self.sync_dir());
+    }
+
+    /// Removes the lock (orphaned lock) for `(remote, local_dir)` if the
+    /// process that created it is gone.
     ///
     /// rclone does **not** self-resolve an abandoned lock: it refuses to sync
     /// and warns that the file must be deleted by hand, so without this an
@@ -439,8 +582,8 @@ impl SyncEngine {
     /// the lock itself instead of using `pgrep -f` because it is exact:
     /// deleting the lock of a live session would allow two concurrent bisync
     /// runs on the same pair, and that corrupts the listings.
-    pub fn clear_orphan_lock(&self) {
-        let lock = self.lock_path();
+    pub fn clear_orphan_lock_for(&self, remote: &str, local_dir: &Path) {
+        let lock = self.lock_path_for(remote, local_dir);
         let Ok(raw) = std::fs::read_to_string(&lock) else {
             return;
         };
@@ -481,10 +624,82 @@ impl SyncEngine {
         );
     }
 
-    /// Path of the bisync lock file for the current `sync_dir`.
+    /// Path of the bisync lock file for the primary `sync_dir`.
     pub fn lock_path(&self) -> PathBuf {
-        bisync_cache_dir().join(format!("{}.lck", self.bisync_prefix()))
+        self.lock_path_for(&rclone_remote(), &self.sync_dir())
     }
+
+    /// Path of the bisync lock file for `(remote, local_dir)`.
+    pub fn lock_path_for(&self, remote: &str, local_dir: &Path) -> PathBuf {
+        bisync_cache_dir().join(format!("{}.lck", Self::bisync_prefix_for(remote, local_dir)))
+    }
+}
+
+/// Normalizes a user-supplied remote path against `base_remote` (e.g. `gdrive:`).
+///
+/// Accepts bare subpaths (`"Photos"`, `"/Photos/"`) as well as explicit
+/// remote-prefixed paths (`"gdrive:Photos"`, `"gdrive:/Photos/"`).
+pub fn normalize_remote_path(base_remote: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once(':') {
+        let sub = rest.trim_matches('/');
+        if sub.is_empty() {
+            format!("{prefix}:")
+        } else {
+            format!("{prefix}:{sub}")
+        }
+    } else {
+        let (base_prefix, base_rest) = base_remote
+            .trim()
+            .split_once(':')
+            .unwrap_or((base_remote.trim(), ""));
+        let base_sub = base_rest.trim_matches('/');
+        let sub = trimmed.trim_matches('/');
+        match (base_sub.is_empty(), sub.is_empty()) {
+            (true, true) => format!("{base_prefix}:"),
+            (true, false) => format!("{base_prefix}:{sub}"),
+            (false, true) => format!("{base_prefix}:{base_sub}"),
+            (false, false) => format!("{base_prefix}:{base_sub}/{sub}"),
+        }
+    }
+}
+
+/// Computes anchored `--exclude` patterns for any sibling remote path that is a
+/// strict descendant of `pair_remote` on the same rclone remote.
+///
+/// For example, if `pair_remote` is `"gdrive:"` and `all_remotes` contains
+/// `"gdrive:Photos"` and `"gdrive:Music"`, this returns
+/// `["/Photos/**", "/Music/**"]`.
+pub fn sibling_excludes(pair_remote: &str, all_remotes: &[String]) -> Vec<String> {
+    let Some((base_a, rest_a)) = pair_remote.split_once(':') else {
+        return Vec::new();
+    };
+    let sub_a = rest_a.trim_matches('/');
+    let mut out = Vec::new();
+    for other in all_remotes {
+        let Some((base_b, rest_b)) = other.split_once(':') else {
+            continue;
+        };
+        if base_a != base_b {
+            continue;
+        }
+        let sub_b = rest_b.trim_matches('/');
+        if sub_b.is_empty() || sub_a == sub_b {
+            continue;
+        }
+        let rel = if sub_a.is_empty() {
+            sub_b
+        } else if let Some(stripped) = sub_b.strip_prefix(sub_a).and_then(|s| s.strip_prefix('/')) {
+            stripped
+        } else {
+            continue;
+        };
+        let pattern = format!("/{rel}/**");
+        if !out.contains(&pattern) {
+            out.push(pattern);
+        }
+    }
+    out
 }
 
 /// Converts a bandwidth limit (`"500k"`, `"1M"`, `"10M"`, `"1G"`, or a bare

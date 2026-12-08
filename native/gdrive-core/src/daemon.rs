@@ -29,7 +29,7 @@ use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::interface;
 use zbus::zvariant::OwnedValue;
 
-use crate::config::{load_config_or_default, save_config, Config};
+use crate::config::{load_config_or_default, save_config, Config, SyncPair};
 use crate::constants::{APP_ID, APP_VERSION};
 use crate::logging::{log_write, Level};
 use crate::sync::{interval_seconds, SyncEngine, SyncStatus};
@@ -360,6 +360,15 @@ fn apply_config_field(cfg: &mut Config, key: &str, value: &str) -> bool {
                 false
             }
         }
+        "sync_pairs" => {
+            if let Ok(pairs) = serde_json::from_str::<Vec<SyncPair>>(value) {
+                let c = cfg.sync_pairs != pairs;
+                cfg.sync_pairs = pairs;
+                c
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
@@ -638,84 +647,83 @@ pub fn spawn_periodic_scheduler(state: Arc<SharedState>) {
     });
 }
 
-/// Starts real-time change detection in `sync_dir`.
+/// Starts real-time change detection across `sync_dir` and all enabled `sync_pairs`.
 ///
 /// Only acts if `config.watch_changes` is enabled (disabled by default,
-/// respecting the user's explicit control). Creates a [`DirWatcher`] that
-/// watches the folder and, after debouncing, triggers a sync reusing
+/// respecting the user's explicit control). Creates a [`DirWatcher`] for each
+/// active local folder and, after debouncing, triggers a sync reusing
 /// [`run_sync`].
 ///
-/// The task is **reactive**: it re-evaluates `watch_changes`/`sync_dir` every few
-/// seconds, so turning the toggle on/off from the UI takes effect
-/// without restarting the daemon. The watcher discards events while a sync is in
-/// progress (avoids the feedback loop), using `state.syncing`.
+/// The task is **reactive**: it re-evaluates `watch_changes`, `sync_dir` and
+/// `sync_pairs` every few seconds, so changes from the UI take effect without
+/// restarting the daemon. Watchers discard events while a sync is in progress
+/// (avoids the feedback loop), using `state.syncing`.
 pub fn spawn_change_watcher(state: Arc<SharedState>) {
     tokio::spawn(async move {
-        let mut rx: Option<std::sync::mpsc::Receiver<()>> = None;
-        let mut watched_dir: Option<std::path::PathBuf> = None;
+        let mut watchers: Vec<(std::path::PathBuf, std::sync::mpsc::Receiver<()>)> = Vec::new();
+        let mut watched_dirs: Vec<std::path::PathBuf> = Vec::new();
 
         loop {
             if state.quit_requested.load(Ordering::SeqCst) {
                 break;
             }
 
-            let (watch, sync_dir) = {
+            let (watch, desired_dirs) = {
                 let cfg = state.config.lock().unwrap();
-                (cfg.watch_changes, cfg.sync_dir.clone())
+                let mut dirs = Vec::new();
+                if !cfg.sync_dir.is_empty() {
+                    dirs.push(std::path::PathBuf::from(&cfg.sync_dir));
+                }
+                for pair in &cfg.sync_pairs {
+                    let local = pair.local_path.trim();
+                    if pair.enabled && !local.is_empty() {
+                        let p = std::path::PathBuf::from(local);
+                        if !dirs.contains(&p) {
+                            dirs.push(p);
+                        }
+                    }
+                }
+                (cfg.watch_changes, dirs)
             };
 
-            match (watch, &watched_dir) {
-                // Start if enabled and we're not watching yet (or the folder changed).
-                (true, None) => {
-                    if !sync_dir.is_empty() {
-                        let path = std::path::PathBuf::from(&sync_dir);
-                        match start_watcher(&state, &path) {
-                            Ok(r) => {
-                                rx = Some(r);
-                                watched_dir = Some(path);
-                            }
-                            Err(_) => {
-                                // We will retry on the next cycle.
-                            }
-                        }
+            if !watch {
+                if !watchers.is_empty() {
+                    watchers.clear();
+                    watched_dirs.clear();
+                }
+            } else if watched_dirs != desired_dirs {
+                watchers.clear();
+                watched_dirs.clear();
+                for path in desired_dirs {
+                    if let Ok(rx) = start_watcher(&state, &path) {
+                        watched_dirs.push(path.clone());
+                        watchers.push((path, rx));
                     }
                 }
-                // Folder changed: restart the watcher on the new path.
-                (true, Some(_)) => {
-                    let current_is_new =
-                        watched_dir.as_deref() != Some(std::path::Path::new(&sync_dir));
-                    if current_is_new {
-                        rx = None; // drop → stops the previous thread.
-                        watched_dir = None;
-                    }
-                }
-                // Disabled: stop.
-                (false, Some(_)) => {
-                    rx = None;
-                    watched_dir = None;
-                }
-                (false, None) => {}
             }
 
-            // Wait for an event or timeout to re-evaluate the config.
-            if let Some(r) = rx.as_ref() {
-                match r.recv_timeout(std::time::Duration::from_secs(3)) {
-                    Ok(()) => {
-                        // Change detected: trigger sync if appropriate.
-                        if !state.is_paused() && !state.syncing.load(Ordering::SeqCst) {
-                            trigger_sync_from_watcher(&state).await;
-                        }
-                    }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        // The watcher's internal thread died; restart.
-                        rx = None;
-                        watched_dir = None;
-                    }
-                }
-            } else {
+            if watchers.is_empty() {
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                continue;
             }
+
+            let mut triggered = false;
+            let mut disconnected = false;
+            for (_, rx) in &watchers {
+                match rx.try_recv() {
+                    Ok(()) => triggered = true,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => disconnected = true,
+                }
+            }
+            if disconnected {
+                watchers.clear();
+                watched_dirs.clear();
+            }
+            if triggered && !state.is_paused() && !state.syncing.load(Ordering::SeqCst) {
+                trigger_sync_from_watcher(&state).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     });
 }
