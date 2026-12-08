@@ -16,6 +16,7 @@ LOG_DIR = CONFIG_DIR
 
 DEFAULTS = {
     "sync_dir": SYNC_DIR_DEFAULT,
+    "sync_pairs": [],
     "sync_interval": "manual",
     "watch_changes": False,
     "paused": False,

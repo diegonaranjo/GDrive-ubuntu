@@ -121,6 +121,16 @@ _BUILTIN = {
         "sync.open": "Abrir",
         "sync.select_folder": "Seleccionar carpeta",
         "sync.config_saved": "Configuración guardada",
+        "sync.extra_folders": "Carpetas adicionales",
+        "sync.extra_folders_desc": "Pares bidireccionales adicionales sincronizados con subcarpetas de Google Drive",
+        "sync.extra_add": "Agregar carpeta",
+        "sync.extra_empty": "No hay carpetas adicionales configuradas",
+        "sync.extra_remote_prompt": "Carpeta remota en Google Drive (ej. Imagenes)",
+        "sync.extra_remove": "Quitar",
+        "sync.extra_cancel": "Cancelar",
+        "sync.extra_save": "Guardar",
+        "sync.extra_added": "Par de sincronización agregado",
+        "sync.extra_removed": "Par de sincronización eliminado",
 
         # ── Selective sync page ──
         "selective.title": "Carpetas",
@@ -338,6 +348,16 @@ _BUILTIN = {
         "sync.open": "Open",
         "sync.select_folder": "Select folder",
         "sync.config_saved": "Settings saved",
+        "sync.extra_folders": "Additional folders",
+        "sync.extra_folders_desc": "Additional bidirectional pairs synced with Google Drive subfolders",
+        "sync.extra_add": "Add folder",
+        "sync.extra_empty": "No additional folders configured",
+        "sync.extra_remote_prompt": "Remote folder in Google Drive (e.g. Photos)",
+        "sync.extra_remove": "Remove",
+        "sync.extra_cancel": "Cancel",
+        "sync.extra_save": "Save",
+        "sync.extra_added": "Sync pair added",
+        "sync.extra_removed": "Sync pair removed",
 
         # ── Selective sync page ──
         "selective.title": "Folders",

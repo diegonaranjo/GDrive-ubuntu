@@ -1,5 +1,6 @@
 """Sync Settings page."""
 
+import os
 import subprocess
 
 import gi
@@ -49,6 +50,17 @@ class SyncSettingsPage(Gtk.Box):
         b.connect("clicked", lambda _: self._pick_folder())
         self._folder_row.add_suffix(b)
         g1.add(self._folder_row)
+
+        self._pairs_group = Adw.PreferencesGroup(
+            title=t("sync.extra_folders"),
+            description=t("sync.extra_folders_desc"),
+        )
+        add_btn = Gtk.Button(label=t("sync.extra_add"), css_classes=["flat"])
+        add_btn.connect("clicked", lambda _: self._pick_extra_folder())
+        self._pairs_group.set_header_suffix(add_btn)
+        self._pair_rows = []
+        col.append(self._pairs_group)
+        self._rebuild_pair_rows()
 
         g2 = Adw.PreferencesGroup(title=t("sync.mode"))
         col.append(g2)
@@ -166,8 +178,125 @@ class SyncSettingsPage(Gtk.Box):
                 save_config(self.config)
                 self._folder_row.set_subtitle(p)
                 self.mgr.config = self.config
+                if hasattr(self.mgr, "push_config"):
+                    self.mgr.push_config()
         except GLib.Error:
             pass
+
+    def _rebuild_pair_rows(self):
+        for row in self._pair_rows:
+            self._pairs_group.remove(row)
+        self._pair_rows.clear()
+
+        pairs = self.config.get("sync_pairs") or []
+        if not pairs:
+            empty = Adw.ActionRow(title=t("sync.extra_empty"))
+            empty.set_sensitive(False)
+            self._pairs_group.add(empty)
+            self._pair_rows.append(empty)
+            return
+
+        for idx, pair in enumerate(pairs):
+            local = pair.get("local_path", "")
+            remote = pair.get("remote_path", "")
+            enabled = bool(pair.get("enabled", True))
+            row = Adw.ActionRow(
+                title=remote or os.path.basename(local),
+                subtitle=local,
+                icon_name="folder-symbolic",
+            )
+            sw = Gtk.Switch(active=enabled, valign=Gtk.Align.CENTER)
+            sw.connect("notify::active", self._on_toggle_pair, idx)
+            row.add_suffix(sw)
+
+            rm = Gtk.Button(label=t("sync.extra_remove"), css_classes=["flat"])
+            rm.set_valign(Gtk.Align.CENTER)
+            rm.connect("clicked", lambda _, i=idx: self._remove_pair(i))
+            row.add_suffix(rm)
+
+            self._pairs_group.add(row)
+            self._pair_rows.append(row)
+
+    def _pick_extra_folder(self):
+        d = Gtk.FileDialog(title=t("sync.select_folder"))
+        d.select_folder(self.get_root(), None, self._on_extra_folder_picked)
+
+    def _on_extra_folder_picked(self, d, result):
+        try:
+            f = d.select_folder_finish(result)
+            if f:
+                self._prompt_remote_name(f.get_path())
+        except GLib.Error:
+            pass
+
+    def _prompt_remote_name(self, local_path):
+        win = Gtk.Window(
+            title=t("sync.extra_add"),
+            transient_for=self.get_root(),
+            modal=True,
+            default_width=400,
+        )
+        box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+            margin_top=16,
+            margin_bottom=16,
+            margin_start=16,
+            margin_end=16,
+        )
+        lbl = Gtk.Label(label=t("sync.extra_remote_prompt"), xalign=0)
+        entry = Gtk.Entry(text=os.path.basename(local_path.rstrip("/")))
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+        cancel = Gtk.Button(label=t("sync.extra_cancel"))
+        save = Gtk.Button(label=t("sync.extra_save"), css_classes=["suggested-action"])
+
+        def _commit(_widget=None):
+            remote = entry.get_text().strip()
+            if not remote:
+                return
+            if ":" not in remote:
+                remote = f"gdrive:{remote.strip('/')}"
+            pairs = list(self.config.get("sync_pairs") or [])
+            pairs.append({
+                "local_path": local_path,
+                "remote_path": remote,
+                "enabled": True,
+            })
+            self._save_pairs(pairs, toast_key="sync.extra_added")
+            win.close()
+
+        cancel.connect("clicked", lambda _: win.close())
+        save.connect("clicked", _commit)
+        entry.connect("activate", _commit)
+        btns.append(cancel)
+        btns.append(save)
+        box.append(lbl)
+        box.append(entry)
+        box.append(btns)
+        win.set_child(box)
+        win.present()
+
+    def _on_toggle_pair(self, switch, _pspec, idx):
+        pairs = list(self.config.get("sync_pairs") or [])
+        if 0 <= idx < len(pairs):
+            pairs[idx] = {**pairs[idx], "enabled": switch.get_active()}
+            self._save_pairs(pairs, toast_key="sync.config_saved")
+
+    def _remove_pair(self, idx):
+        pairs = list(self.config.get("sync_pairs") or [])
+        if 0 <= idx < len(pairs):
+            pairs.pop(idx)
+            self._save_pairs(pairs, toast_key="sync.extra_removed")
+
+    def _save_pairs(self, pairs, toast_key="sync.config_saved"):
+        self.config["sync_pairs"] = pairs
+        save_config(self.config)
+        self.mgr.config = self.config
+        if hasattr(self.mgr, "push_config"):
+            self.mgr.push_config()
+        self._rebuild_pair_rows()
+        if hasattr(self, "_on_toast") and self._on_toast:
+            self._on_toast(t(toast_key))
 
     def _on_mode(self, row, _):
         self.config["sync_mode"] = MODES[row.get_selected()]

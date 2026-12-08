@@ -8,6 +8,8 @@ If the daemon is not available, `available` is `False` and the methods are safe
 no-ops; the UI may then opt for a fallback.
 """
 
+import json
+
 import gi
 gi.require_version("Gio", "2.0")
 gi.require_version("GObject", "2.0")
@@ -194,6 +196,10 @@ class DaemonClient(GObject.Object):
         """No-op: the daemon re-evaluates `sync_interval` continuously."""
         pass
 
+    def push_config(self):
+        """Pushes relevant sync configuration keys to the running daemon."""
+        self._push_interval()
+
     def _push_interval(self):
         if not self._conn or not self._available:
             return
@@ -203,9 +209,11 @@ class DaemonClient(GObject.Object):
         changes = GLib.Variant(
             "a{ss}",
             {
+                "sync_dir": self.config.get("sync_dir", ""),
                 "sync_interval": self.config.get("sync_interval", "manual"),
                 "sync_mode": self.config.get("sync_mode", "mirror"),
                 "watch_changes": "true" if self.config.get("watch_changes", False) else "false",
+                "sync_pairs": json.dumps(self.config.get("sync_pairs", [])),
             },
         )
         try:
