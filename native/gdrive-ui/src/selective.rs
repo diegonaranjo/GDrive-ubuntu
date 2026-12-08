@@ -154,10 +154,9 @@ fn trigger_listing(
                 .build();
             let selected = selected.clone();
             let client = client.clone();
-            let dir_clone = dir.clone();
             sw.connect_active_notify(move |switch| {
                 let active = switch.is_active();
-                selected.borrow_mut().insert(dir_clone.clone(), active);
+                selected.borrow_mut().insert(dir.clone(), active);
                 persist_selection(&selected.borrow(), &client);
             });
             row.add_suffix(&sw);

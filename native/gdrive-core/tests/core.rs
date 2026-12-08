@@ -866,8 +866,7 @@ fn test_log_timestamps_are_local_time() {
         std::process::Command::new("date")
             .args(args)
             .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .unwrap_or_default()
+            .map_or_default(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
     };
 
     let before = shell_date(&["+%Y-%m-%d %H:%M"]);

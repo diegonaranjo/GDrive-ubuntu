@@ -124,12 +124,11 @@ pub fn set_u64(map: &mut HashMap<String, Value>, key: &str, val: u64) {
 pub fn selected_folders(map: &HashMap<String, Value>) -> Vec<String> {
     map.get("selected_folders")
         .and_then(|v| v.as_array())
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 /// Sets the selected-folders list in the config map.
