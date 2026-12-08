@@ -44,6 +44,7 @@ lint: ## Check script syntax (bash -n / sh -n)
 	@bash -n setup.sh && echo "setup.sh: OK"
 	@bash -n launch.sh && echo "launch.sh: OK"
 	@bash -n tools/check-deb.sh && echo "tools/check-deb.sh: OK"
+	@bash -n tools/demo-screenshot.sh && echo "tools/demo-screenshot.sh: OK"
 	@sh -n DEBIAN/postinst && echo "DEBIAN/postinst: OK"
 	@sh -n DEBIAN/postrm && echo "DEBIAN/postrm: OK"
 	@echo "All scripts pass syntax check"

@@ -4,6 +4,37 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-08
+
+### Added
+
+- **Native Rust GTK4/libadwaita UI (`native/gdrive-ui`)**: completed all six
+  pages (`Status`, `Account`, `Sync`, `Folders`, `Settings`, `Activity`),
+  additional multi-pair management, live status stats (`files_synced`, `errors`,
+  human-readable progress, pause/resume toggle), `GDRIVE_CONFIG_DIR` isolation,
+  128 KB log tail reader, ZIP log export, ES/EN live language switch, first-run
+  OAuth prompt, keyboard shortcuts, and embedded CSS fallback.
+- **Integrated StatusNotifierItem tray (`ksni`) inside `gdrive-daemon`**:
+  replaced the separate Python/GTK3 `gdrive-tray.py` process and
+  `gdrive-tray.service` (~55 MB RSS saved).
+- **Bidirectional multi-pair synchronization**: added `Config.sync_pairs` with
+  automatic sibling subpath `--exclude` injection on parent pairs,
+  `--drive-stop-on-upload-limit`, and per-pair fault isolation.
+
+### Changed
+
+- Removed the legacy Python UI (`gdrive-app.py`, `gdrive-tray.py`, `gdrive/`)
+  and updated `DEBIAN/control`, `build-deb.sh`, `setup.sh`, `launch.sh`,
+  `verify.sh`, `tools/check-deb.sh`, `tools/demo-screenshot.sh`, and CI to
+  build, test, and package the pure-Rust stack (`gdrive-daemon` + `gdrive-ui` /
+  `gdrive`) alongside the standalone `nautilus-extension/`.
+
+### Fixed
+
+- D-Bus progress/speed/finish signals in `gdrive-daemon` now emit from the
+  bus owner connection instead of a fresh secondary connection, and
+  `rclone_lsd` preserves spaces in remote folder names.
+
 ## [Unreleased]
 
 ### Added

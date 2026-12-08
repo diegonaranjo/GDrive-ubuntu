@@ -1,14 +1,10 @@
 #!/bin/bash
 # GDrive - Launcher
-# Starts the native daemon (Rust) and the main window (GTK4).
-# The tray icon is handled EXCLUSIVELY by the systemd user service
-# `gdrive-tray.service` to avoid duplicates at startup.
+# Starts the native Rust daemon (which also owns the system tray) and opens the
+# native GTK4/libadwaita window (`gdrive-ui`).
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-# 1. Native daemon (Rust). Tray and app detect it and respect a running one.
-# The candidates cover all three installs: this clone's release/debug build,
-# setup.sh's user install and the packaged /usr/bin/gdrive-daemon.
 DAEMON_BIN=""
 for cand in \
     "$SCRIPT_DIR/native/gdrive-core/target/release/gdrive-daemon" \
@@ -21,26 +17,36 @@ do
         break
     fi
 done
-# The "already running" test is ownership of the D-Bus name, not `pgrep
-# -f`: the pgrep pattern matched the command line of the shell calling
-# this script, so launch.sh "saw" processes that did not exist and skipped
-# startup (measured: `busctl --user status` gives 0 with owner, 1 without).
+
 if [ -x "$DAEMON_BIN" ] && ! busctl --user status com.gdrive.Client > /dev/null 2>&1; then
     if systemctl --user cat gdrive-daemon.service > /dev/null 2>&1; then
-        # setup.sh installed the supervised unit: let systemd own the process
-        # so a crashed engine comes back without the UI spawning a copy.
         systemctl --user start gdrive-daemon.service > /dev/null 2>&1 || true
     else
         "$DAEMON_BIN" >/dev/null 2>&1 &
     fi
 fi
 
-# 2. Main window (only if there is no instance already running).
+UI_BIN=""
+for cand in \
+    "$SCRIPT_DIR/native/gdrive-ui/target/release/gdrive-ui" \
+    "$SCRIPT_DIR/native/gdrive-ui/target/debug/gdrive-ui" \
+    "${HOME:-/nonexistent}/.local/bin/gdrive-ui" \
+    /usr/bin/gdrive-ui
+do
+    if [ -x "$cand" ]; then
+        UI_BIN="$cand"
+        break
+    fi
+done
+
 if ! busctl --user status com.gdrive.ClientUI > /dev/null 2>&1; then
-    python3 "$SCRIPT_DIR/gdrive-app.py" &
+    if [ -x "$UI_BIN" ]; then
+        "$UI_BIN" "$@" &
+    else
+        echo "error: gdrive-ui binary not found (build native/gdrive-ui first)" >&2
+        exit 1
+    fi
 else
-    # Reuse the existing window instead of opening a second one: activate
-    # the registered instance over D-Bus (com.gdrive.ClientUI).
     gapplication activate com.gdrive.ClientUI >/dev/null 2>&1 ||
         dbus-send --session --type=method_call \
             --dest=com.gdrive.ClientUI \

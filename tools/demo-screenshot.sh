@@ -1,14 +1,9 @@
 #!/usr/bin/env bash
-# Generate the README screenshots from synthetic data.
+# Generate the README screenshots from synthetic data using the native Rust UI
+# and daemon inside an isolated sandbox.
 #
-# The app runs inside a sandbox: a temporary HOME (it never reads or writes
-# ~/.config/gdrive), its own D-Bus session (it cannot disturb a running
-# instance), its own X session (Xvfb) and an rclone `demo:` remote pointing at
-# an invented tree. The images therefore cannot leak the operator's paths,
-# accounts or files.
-#
-# Requires: Xvfb, ffmpeg with x11grab, rclone, python3 with Pillow, and a built
-# daemon (native/gdrive-core/target/release/gdrive-daemon).
+# Requires: Xvfb, ffmpeg with x11grab, rclone, python3 with Pillow, and built
+# release binaries (`gdrive-daemon` and `gdrive-ui`).
 #
 # Usage: tools/demo-screenshot.sh [output dir]      (default: docs/images)
 
@@ -17,13 +12,13 @@ set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-$REPO/docs/images}"
 DAEMON="$REPO/native/gdrive-core/target/release/gdrive-daemon"
-APP="$REPO/gdrive-app.py"
+UI="$REPO/native/gdrive-ui/target/release/gdrive-ui"
 
 for req in Xvfb ffmpeg rclone; do
     command -v "$req" >/dev/null || { echo "missing dependency: $req" >&2; exit 1; }
 done
 [ -x "$DAEMON" ] || { echo "daemon not built: run cargo build --release in native/gdrive-core" >&2; exit 1; }
-[ -f "$APP" ] || { echo "cannot find $APP" >&2; exit 1; }
+[ -x "$UI" ] || { echo "UI not built: run cargo build --release in native/gdrive-ui" >&2; exit 1; }
 python3 -c "import PIL" 2>/dev/null || { echo "missing python3 Pillow" >&2; exit 1; }
 
 BOX="$(mktemp -d)"
@@ -32,7 +27,6 @@ mkdir -p "$BOX/home/.config/gdrive" "$BOX/tree/Documentos/Proyecto Alpha" \
          "$BOX/tree/Documentos/Informes" "$BOX/tree/Fotos/2026" "$BOX/tree/Audios"
 mkdir -p "$OUT_DIR"
 
-# Demo tree: generic names and meaningless content.
 for f in "$BOX/tree/Documentos/Proyecto Alpha/notas.md" \
          "$BOX/tree/Documentos/Proyecto Alpha/plan.md" \
          "$BOX/tree/Documentos/Informes/informe.md" \
@@ -45,40 +39,38 @@ ln -s "$BOX/tree/Documentos" "$BOX/home/GoogleDrive/Documentos"
 ln -s "$BOX/tree/Fotos" "$BOX/home/GoogleDrive/Fotos"
 ln -s "$BOX/tree/Audios" "$BOX/home/GoogleDrive/Audios"
 
-# Icons: if setup.sh already ran, reuse the installed set read-only so the
-# screenshot matches the real app. Without them GTK falls back to defaults.
 if [ -d "$HOME/.local/share/icons/hicolor" ]; then
     mkdir -p "$BOX/home/.local/share"
     ln -s "$HOME/.local/share/icons" "$BOX/home/.local/share/icons"
 fi
 
-# Synthetic settings: starts from the project defaults and pins an example
-# path. start_hidden is False so the window shows up without being asked for.
-python3 - "$REPO" "$BOX" <<'PY'
-import json, pathlib, sys
-sys.path.insert(0, sys.argv[1])
-from gdrive.config import DEFAULTS
-c = dict(DEFAULTS)
-c.update({
-    "sync_dir": "/home/usuario/GoogleDrive",
-    "language": "es",
-    "sync_interval": "15min",
-    "bandwidth_limit": "2M",
-    "start_hidden": False,
-    "last_sync": "",
-    "last_sync_ok": False,
-})
-d = pathlib.Path(sys.argv[2]) / "home/.config/gdrive"
-d.mkdir(parents=True, exist_ok=True)
-(d / "settings.json").write_text(json.dumps(c, indent=2))
-PY
+cat > "$BOX/home/.config/gdrive/settings.json" <<'JSON'
+{
+  "sync_dir": "/home/usuario/GoogleDrive",
+  "sync_pairs": [],
+  "sync_interval": "15min",
+  "watch_changes": false,
+  "paused": false,
+  "bandwidth_limit": "2M",
+  "sync_mode": "mirror",
+  "notifications_enabled": true,
+  "launch_on_startup": true,
+  "start_hidden": false,
+  "logging_enabled": true,
+  "log_level": "info",
+  "language": "es",
+  "window_width": 1000,
+  "window_height": 700,
+  "last_sync": "",
+  "last_sync_ok": false
+}
+JSON
 
 HOME="$BOX/home" RCLONE_CONFIG="$BOX/home/rclone.conf" \
     rclone config create demo alias remote="$BOX/tree/" >/dev/null 2>&1
 
 cat > "$BOX/inner.sh" <<'INNER'
 #!/usr/bin/env bash
-# Inside the sandbox: DISPLAY, HOME and RCLONE_CONFIG are already set.
 set -u
 export GDK_BACKEND=x11
 
@@ -109,10 +101,9 @@ except Exception:
 PY
 }
 
-capturar() {  # $1 = destination .png; retries until the window is drawn
+capturar() {
     local i px
     for i in 1 2 3 4 5 6 7 8; do
-        # -draw_mouse 0 goes BEFORE -i: it is an x11grab input option.
         ffmpeg -loglevel error -f x11grab -video_size 1180x780 -draw_mouse 0 \
             -i "$DISPLAY" -frames:v 1 "$1" -y 2>/dev/null
         px=$(contenido "$1")
@@ -124,16 +115,15 @@ capturar() {  # $1 = destination .png; retries until the window is drawn
 }
 
 cd "$1" || exit 1
-"$2" >/dev/null 2>&1 &
+GDRIVE_NO_TRAY=1 "$2" >/dev/null 2>&1 &
 DAE=$!
 sleep 2
-python3 "$3" >/dev/null 2>&1 &
+"$3" >/dev/null 2>&1 &
 APP=$!
-sleep 8
+sleep 4
 capturar "$4/screenshot-status.png"
-gapplication activate com.gdrive.ClientUI 2>/dev/null || true
 gapplication action com.gdrive.ClientUI go-settings 2>/dev/null || true
-sleep 3
+sleep 2
 capturar "$4/screenshot-settings.png"
 kill "$APP" "$DAE" 2>/dev/null
 wait 2>/dev/null
@@ -141,9 +131,9 @@ INNER
 
 mkdir -p "$BOX/dest"
 HOME="$BOX/home" GDRIVE_REMOTE="demo:" RCLONE_CONFIG="$BOX/home/rclone.conf" \
-    REPO="$REPO" DAEMON="$DAEMON" APP="$APP" DEST="$BOX/dest" \
+    REPO="$REPO" DAEMON="$DAEMON" UI="$UI" DEST="$BOX/dest" \
     dbus-run-session -- xvfb-run -a -s "-screen 0 1180x780x24" \
-    bash "$BOX/inner.sh" "$REPO" "$DAEMON" "$APP" "$BOX/dest"
+    bash "$BOX/inner.sh" "$REPO" "$DAEMON" "$UI" "$BOX/dest"
 
 cp "$BOX/dest"/*.png "$OUT_DIR"/ 2>/dev/null || {
     echo "no screenshots were generated" >&2; exit 1; }

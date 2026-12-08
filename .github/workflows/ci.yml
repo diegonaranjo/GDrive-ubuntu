@@ -36,8 +36,8 @@ jobs:
           chmod +x tools/secret-scan.sh
           ./tools/secret-scan.sh range "$range"
 
-  rust:
-    name: Rust (fmt + clippy + test + build)
+  rust-core:
+    name: Rust core (fmt + clippy + test + build)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -67,20 +67,52 @@ jobs:
       - name: Build release
         run: cargo build --release --locked
 
-  python:
-    name: Python (syntax compilation)
+  rust-ui:
+    name: Rust GTK4 UI (fmt + clippy + test + build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: native/gdrive-ui
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GTK4 / libadwaita dev libraries
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native/gdrive-ui
+
+      - name: Format (rustfmt --check)
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (strict linting)
+        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --all-targets --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+  nautilus:
+    name: Nautilus extension
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Verify UI syntax
+      - name: Verify syntax and labels
         run: |
-          python3 -m py_compile gdrive/*.py gdrive/pages/*.py gdrive-app.py gdrive-tray.py
-
-      - name: Catalog parity (es/en)
-        run: python3 -m unittest discover -s gdrive/tests -v
+          python3 -m py_compile nautilus-extension/goa_drive.py
+          python3 -m unittest discover -s nautilus-extension -v
 
   package:
     name: Package (.deb)
@@ -88,24 +120,31 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install GTK4 / libadwaita dev libraries
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
+
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: native/gdrive-core
+          workspaces: |
+            native/gdrive-core
+            native/gdrive-ui
 
       - name: Script syntax
         run: |
           bash -n build-deb.sh
+          bash -n setup.sh
+          bash -n launch.sh
           bash -n verify.sh
           bash -n tools/check-deb.sh
           sh -n DEBIAN/postinst
           sh -n DEBIAN/postrm
 
-      # The package used to contain no application code, no daemon and an Exec
-      # pointing at a placeholder, so it installed cleanly and launched nothing.
       - name: Build the package
         run: ./build-deb.sh
 

@@ -18,7 +18,7 @@ fi
 # root and cannot write into ~/.config/systemd/user for the real user.
 if [ "$1" = "configure" ]; then
     echo "Google Drive installed."
-    echo "For the tray icon and the supervised engine, run ./setup.sh from your clone as your user."
+    echo "For the supervised daemon and integrated tray, run ./setup.sh from your clone as your user."
 fi
 
 exit 0

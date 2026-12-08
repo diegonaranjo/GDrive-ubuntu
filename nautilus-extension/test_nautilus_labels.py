@@ -1,4 +1,4 @@
-"""Nautilus extension labels (issue #1, S3): inline ES/EN map, no gdrive import."""
+"""Nautilus extension labels: inline ES/EN map, no external package import."""
 
 import sys
 import unittest
@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 class NautilusLabelsTest(unittest.TestCase):
-    """The extension keeps an inline ES/EN map and never imports `gdrive`.
+    """The extension keeps an inline ES/EN map and stays completely self-contained.
 
     `gi` is stubbed: the real module needs a running Nautilus session, and the
     extension only touches it at class-definition time.
@@ -41,11 +41,7 @@ class NautilusLabelsTest(unittest.TestCase):
         sys.modules["gi"] = gi
         sys.modules["gi.repository"] = repo
 
-        src = (
-            Path(__file__).resolve().parents[2]
-            / "nautilus-extension"
-            / "goa_drive.py"
-        )
+        src = Path(__file__).resolve().parent / "goa_drive.py"
         spec = importlib.util.spec_from_file_location("goa_drive_under_test", src)
         cls.mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.mod)

@@ -1,12 +1,7 @@
 #!/bin/bash
 #
-# check-deb.sh — verifies that the built .deb contains a runnable application.
-#
-# The package used to ship the launcher and the documentation but no
-# application code, no daemon binary and an `Exec` still pointing at
-# RUTA_DEL_PROYECTO (issue #2). A .deb that installs cleanly and launches
-# nothing is worse than no .deb at all, so this script asserts content, not
-# merely that `dpkg-deb --build` exited 0.
+# check-deb.sh — verifies that the built .deb contains a runnable pure-Rust
+# desktop client (gdrive-daemon + gdrive-ui) and Nautilus extension.
 #
 # Usage: tools/check-deb.sh [path/to/package.deb]
 #   Without an argument it builds the package first.
@@ -47,55 +42,45 @@ pass() { green "$1"; }
 echo "Checking $DEB"
 echo
 
-# ── 1. Application code ─────────────────────────────────────────────────────
+# ── 1. Assets & absence of retired Python UI/tray ───────────────────────────
 echo "Application payload:"
 for path in \
-    usr/share/gdrive/gdrive-app.py \
-    usr/share/gdrive/gdrive-tray.py \
-    usr/share/gdrive/launch.sh \
     usr/share/gdrive/theme/theme.css \
-    usr/share/gdrive/gdrive/__init__.py \
-    usr/share/gdrive/gdrive/config.py \
-    usr/share/gdrive/gdrive/i18n.py \
-    usr/share/gdrive/gdrive/helpers.py \
-    usr/share/gdrive/gdrive/window.py \
-    usr/share/gdrive/gdrive/constants.py \
-    usr/share/gdrive/gdrive/daemon_client.py \
-    usr/share/gdrive/gdrive/widgets.py \
-    usr/share/gdrive/gdrive/theme.py
+    usr/share/gdrive/icons/google-drive.svg
 do
     [ -f "$ROOT/fs/$path" ] || fail "missing /$path"
 done
-for path in usr/share/gdrive/gdrive/pages; do
-    [ -d "$ROOT/fs/$path" ] || fail "missing /$path"
+for retired in \
+    usr/share/gdrive/gdrive-app.py \
+    usr/share/gdrive/gdrive-tray.py \
+    usr/share/gdrive/gdrive
+do
+    [ ! -e "$ROOT/fs/$retired" ] || fail "retired Python legacy /$retired still staged"
 done
-[ -f "$ROOT/fs/usr/share/gdrive/gdrive/pages/status.py" ] \
-    || fail "missing /usr/share/gdrive/gdrive/pages/status.py"
-[ "$failures" -eq 0 ] && pass "application package staged"
+[ "$failures" -eq 0 ] && pass "native assets staged cleanly (no legacy Python UI)"
 
 # ── 2. Binaries and entry points ────────────────────────────────────────────
 echo
 echo "Entry points:"
-[ -x "$ROOT/fs/usr/bin/gdrive" ] || fail "/usr/bin/gdrive missing or not executable"
+[ -e "$ROOT/fs/usr/bin/gdrive" ] || fail "/usr/bin/gdrive missing"
+[ -x "$ROOT/fs/usr/bin/gdrive-ui" ] || fail "/usr/bin/gdrive-ui missing or not executable"
 [ -x "$ROOT/fs/usr/bin/gdrive-daemon" ] || fail "/usr/bin/gdrive-daemon missing or not executable"
-if [ -x "$ROOT/fs/usr/bin/gdrive-daemon" ]; then
-    if file "$ROOT/fs/usr/bin/gdrive-daemon" | grep -q 'ELF'; then
-        pass "daemon is a compiled ELF binary"
-    else
-        fail "/usr/bin/gdrive-daemon is not an ELF binary"
+
+for bin in usr/bin/gdrive-daemon usr/bin/gdrive-ui; do
+    if [ -x "$ROOT/fs/$bin" ]; then
+        if file -L "$ROOT/fs/$bin" | grep -q 'ELF'; then
+            pass "/$bin is a compiled ELF binary"
+        else
+            fail "/$bin is not an ELF binary"
+        fi
     fi
-fi
-if [ -x "$ROOT/fs/usr/bin/gdrive" ]; then
-    # The entry point starts the shared launcher, and the launcher starts the
-    # window. Asserting the chain (not just the first file) keeps one startup
-    # path shared with the clone install instead of duplicating it in a wrapper.
-    launcher="$(grep -o '/usr/share/gdrive/[a-z-]*\.sh' "$ROOT/fs/usr/bin/gdrive" | head -1)"
-    if [ -n "$launcher" ] && grep -q 'gdrive-app\.py' "$ROOT/fs$launcher" 2>/dev/null; then
-        pass "/usr/bin/gdrive reaches the window through $launcher"
-    elif grep -q 'gdrive-app\.py' "$ROOT/fs/usr/bin/gdrive"; then
-        pass "/usr/bin/gdrive starts the window directly"
+done
+
+if [ -L "$ROOT/fs/usr/bin/gdrive" ] || [ -x "$ROOT/fs/usr/bin/gdrive" ]; then
+    if file -L "$ROOT/fs/usr/bin/gdrive" | grep -q 'ELF'; then
+        pass "/usr/bin/gdrive resolves to a compiled ELF binary"
     else
-        fail "/usr/bin/gdrive does not reach gdrive-app.py"
+        fail "/usr/bin/gdrive does not resolve to an ELF binary"
     fi
 fi
 
@@ -138,9 +123,9 @@ else
     pass "no unresolved @PLACEHOLDER@ token"
 fi
 
-for retired in gnome-online-accounts gir1.2-goa-1.0; do
+for retired in gnome-online-accounts gir1.2-goa-1.0 gir1.2-ayatanaappindicator3-0.1 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1; do
     if grep -q "$retired" "$ROOT/meta/control"; then
-        fail "DEBIAN/control still depends on $retired (GOA dropped Drive file support)"
+        fail "DEBIAN/control still depends on retired $retired"
     fi
 done
 
@@ -162,12 +147,11 @@ host_arch="$(dpkg --print-architecture)"
 if [ "$pkg_arch" = "$host_arch" ]; then
     pass "Architecture: $pkg_arch (matches the host)"
 elif [ "$pkg_arch" = "all" ]; then
-    fail "Architecture: all, but the package ships a compiled daemon"
+    fail "Architecture: all, but the package ships compiled binaries"
 else
     fail "Architecture: $pkg_arch does not match the host ($host_arch)"
 fi
 
-# The desktop entry must launch something the package installed.
 exec_line="$(grep '^Exec=' "$ROOT/fs/usr/share/applications/gdrive-settings.desktop" | cut -d= -f2-)"
 exec_path="$(printf '%s' "$exec_line" | awk '{print $1}')"
 if [ -n "$exec_path" ] && [ -e "$ROOT/fs$exec_path" ]; then

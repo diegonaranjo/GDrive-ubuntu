@@ -10,23 +10,18 @@ Ubuntu). It reimplements the orchestration layer that lived in Python
 > **`rclone`** as a subprocess. This crate builds commands, manages state and
 > parses output; it does not reimplement the transfer.
 
-## Hybrid architecture
+## Architecture
 
 ```
-┌──────────────────────────────────────────────────────────┐
-│ gdrive-core (Rust, this crate) — the engine               │
-│   config · sync (rclone bisync) · logging · i18n · rclone │
-└───────────────────────────┬──────────────────────────────┘
-                            │ D-Bus (later phase)
- ┌──────────────────────────┴───────────────────────────────┐
-│ UI GTK4/libadwaita (Python PyGObject) — window + pages    │
-│ tray GTK3/AppIndicator3 (Python) — tray icon              │
-└───────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────────┐
+│ gdrive-core (Rust, this crate) — daemon + integrated ksni tray       │
+│   config · sync (rclone bisync multi-pair) · logging · i18n · tray   │
+└───────────────────────────┬──────────────────────────────────────────┘
+                            │ D-Bus (com.gdrive.Daemon1)
+┌───────────────────────────┴──────────────────────────────────────────┐
+│ native/gdrive-ui (Rust GTK4/libadwaita) — six-page desktop window    │
+└──────────────────────────────────────────────────────────────────────┘
 ```
-
-The current GTK4 UI is functional and attractive; the `gtk4-rs` ecosystem is
-stagnant, so the recommended migration keeps the UI in Python and moves the
-logic into the Rust core, communicating over D-Bus.
 
 ## Modules
 
@@ -72,7 +67,7 @@ cargo build --release      # produces target/release/gdrive-daemon
 Smoke-test CLI:
 
 ```bash
-gdrive-core version        # 1.2.0
+gdrive-core version        # 2.0.0
 gdrive-core authorized     # true/false (valid token)
 gdrive-core email          # email of the connected account
 gdrive-core about          # storage JSON
@@ -134,8 +129,8 @@ changes.
 
 - [x] Phase 1 — standalone `gdrive-core` + tests
 - [x] Phase 2 — D-Bus daemon (`zbus`) exposing status, progress and `sync-now`
-- [x] Phase 3 — Python GTK4 UI wired to the daemon (D-Bus client + progress + periodic sync)
-- [ ] Phase 4 — `.deb` packaging (native binary + assets)
+- [x] Phase 3 — native Rust GTK4/libadwaita UI (`gdrive-ui`) + integrated `ksni` tray in `gdrive-daemon`
+- [x] Phase 4 — `.deb` packaging (`gdrive`, `gdrive-ui`, `gdrive-daemon`, assets) and legacy Python UI removal
 
 ## License
 

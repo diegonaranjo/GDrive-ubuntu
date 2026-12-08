@@ -1,9 +1,8 @@
 # Plan: UI Refactor and Reformat — Migrate to Native Rust GTK4
 
-> Status: **Approved — Phase 1 in progress**.
-> Date: 2026-09-06
-> Target: GDrive v2.0 (post the v1.0 Python UI)
-> Branch: `feature/rust-ui`
+> Status: **Completed — v2.0 native Rust UI & integrated `ksni` tray shipped**.
+> Date: 2026-12-08
+> Target: GDrive v2.0
 
 ## 1. Context and Problem
 

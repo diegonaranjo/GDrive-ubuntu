@@ -1,7 +1,7 @@
 # GDrive — Desktop Client for Ubuntu
 
 A native Google Drive desktop client for Ubuntu and other GNOME-based Linux distributions.
-Built with GTK4/libadwaita for the main window, a GTK3/AppIndicator3 system-tray daemon, and rclone for synchronization.
+Built in **Rust** with a native **GTK4/libadwaita** desktop window (`gdrive-ui`), an integrated **StatusNotifierItem** system tray inside `gdrive-daemon`, and `rclone` for synchronization.
 
 [![CI](https://github.com/diegonaranjo/GDrive-ubuntu/actions/workflows/ci.yml/badge.svg)](https://github.com/diegonaranjo/GDrive-ubuntu/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -60,12 +60,12 @@ Captured against a synthetic demo tree, not a live account: the app was run with
 folder names and account details in these images are not real.
 
 
-- **GTK4/libadwaita UI** with a sidebar and six pages
+- **Native Rust GTK4/libadwaita UI (`gdrive-ui`)** with a sidebar and six pages
 - **Google Drive visual identity** — official palette, animated status badges with halo, gradient progress bars
-- **System-tray icon** with iconified menu and live status
-- **Synchronization** via rclone bisync (manual or scheduled)
+- **Integrated native system tray** (`ksni` StatusNotifierItem inside `gdrive-daemon`, zero GTK3/Python overhead)
+- **Bidirectional multi-pair synchronization** via `rclone bisync` (primary folder + additional folder pairs with automatic sibling subpath exclusion and `--drive-stop-on-upload-limit`)
 - **Selective sync** per remote folder
-- **Full configuration** — bandwidth limits, transfer threads, exclusion patterns, proxy, cache
+- **Full configuration** — bandwidth limits, transfer threads, exclusion patterns, proxy, cache, ES/EN i18n
 - **Toasts, confirmation dialogs, keyboard shortcuts** (Ctrl+S, Ctrl+R, Ctrl+,, F5)
 - **Desktop notifications** when a sync finishes
 - **Logging system** with rotation and ZIP export
@@ -75,21 +75,22 @@ folder names and account details in these images are not real.
 ## Requirements
 
 - Ubuntu 22.04 LTS+ (or any distro shipping GNOME and GTK 4.10+)
-- Python 3.10+
-- rclone
+- `rclone`
 - Internet connection
 
-### Dependencies
+### Runtime Dependencies
 
 ```bash
 sudo apt install \
-    gtk4 libadwaita-1 \
-    python3-gi python3-gi-cairo \
-    gir1.2-gtk-4.0 gir1.2-adw-1 gir1.2-gio-2.0 \
-    gir1.2-gdk-4.0 gir1.2-glib-2.0 \
-    gir1.2-ayatanaappindicator3-0.1 \
+    libgtk-4-1 libadwaita-1-0 \
     python3-nautilus gir1.2-nautilus-4.1 \
     rclone
+```
+
+### Build Dependencies (when compiling from source)
+
+```bash
+sudo apt install libgtk-4-dev libadwaita-1-dev
 ```
 
 ---
@@ -103,22 +104,22 @@ cannot be package-owned (`~/.config/systemd/user` belongs to the user), so
 
 | What | `.deb` (system-wide) | `./setup.sh` (per user) |
 | ---- | -------------------- | ----------------------- |
-| App, daemon, theme | `/usr/share/gdrive`, `/usr/bin/gdrive`, `/usr/bin/gdrive-daemon` | daemon copied to `~/.local/bin` |
+| App, daemon, theme | `/usr/bin/gdrive`, `/usr/bin/gdrive-ui`, `/usr/bin/gdrive-daemon`, `/usr/share/gdrive/` | binaries copied to `~/.local/bin/` |
 | Nautilus extension | `/usr/share/nautilus-python/extensions` | `~/.local/share/nautilus-python/extensions` |
-| systemd user units | **not installed by the package** | `~/.config/systemd/user` |
+| systemd user unit | **not installed by the package** | `~/.config/systemd/user/gdrive-daemon.service` |
 
 ### Option A — the package
 
 ```bash
-make build                               # compiles the daemon and stages the app
+make build                               # compiles daemon + UI and stages the .deb
 sudo apt install ./build/google-drive-ubuntu-*.deb   # apt resolves the dependencies
 ./verify.sh                              # asserts the packaged layout
-./setup.sh                               # optional: tray + supervised engine, as your user
+./setup.sh                               # optional: supervised daemon + tray unit, as your user
 ```
 
 `make check-deb` (or `tools/check-deb.sh`) builds the package and asserts its
-contents: application code, daemon binary, entry points, icons, desktop entries,
-no placeholder left in `Exec`, and no `gnome-online-accounts` in `Depends`.
+contents: both ELF binaries, entry points, assets, icons, desktop entries,
+no placeholder left in `Exec`, and no retired Python/GOA dependencies in `Depends`.
 
 ### Option B — from the clone
 
@@ -127,40 +128,45 @@ no placeholder left in `Exec`, and no `gnome-online-accounts` in `Depends`.
 git clone https://github.com/diegonaranjo/GDrive-ubuntu.git ~/GDrive
 cd ~/GDrive
 
-# 2. Install icons, .desktop launcher, tray service, and the Nautilus extension
+# 2. Build both Rust binaries
+( cd native/gdrive-core && cargo build --release --locked )
+( cd native/gdrive-ui && cargo build --release --locked )
+
+# 3. Install binaries, icons, .desktop launcher, systemd service, and Nautilus extension
 ./setup.sh
 
-# 3. Configure rclone (first time only)
+# 4. Configure rclone (first time only)
 rclone config
 #   → n (new remote)
 #   → name: gdrive
 #   → type:  drive
 #   → follow the OAuth wizard in the browser
 
-# 4. Launch the app
+# 5. Launch the app
 bash ~/GDrive/launch.sh
 ```
 
-Optional — start the sync engine and the tray icon at login:
+Optional — start the sync engine and integrated tray icon at login:
 
 ```bash
-systemctl --user enable --now gdrive-daemon.service gdrive-tray.service
+systemctl --user enable --now gdrive-daemon.service
 ```
 
-`gdrive-daemon.service` supervises the Rust engine (`Restart=on-failure`), so a
-crashed sync engine comes back on its own and `rclone` children stay inside the
-unit's cgroup. When the unit is installed, `launch.sh` and the UI start the
-engine through it instead of spawning an unsupervised copy of the binary.
+`gdrive-daemon.service` supervises the Rust engine and integrated tray
+(`Restart=on-failure`), so a crashed sync engine comes back on its own and
+`rclone` children stay inside the unit's cgroup. When the unit is installed,
+`launch.sh` and `gdrive-ui` start the engine through it instead of spawning an
+unsupervised copy of the binary.
 
 Verify the wiring:
 
 ```bash
-# Both units enabled, and wanted by the graphical session (not default.target)
-systemctl --user is-enabled gdrive-daemon.service gdrive-tray.service
+# Unit enabled and wanted by the graphical session (not default.target)
+systemctl --user is-enabled gdrive-daemon.service
 ls ~/.config/systemd/user/graphical-session.target.wants/ | grep gdrive
 
-# They stop with the session, instead of outliving it until the display vanishes
-systemctl --user show gdrive-daemon.service gdrive-tray.service -p Id -p PartOf
+# Stops with the session instead of outliving it
+systemctl --user show gdrive-daemon.service -p Id -p PartOf
 
 # The engine is really supervised: kill it hard and watch systemd bring it back
 systemctl --user kill -s KILL gdrive-daemon.service; sleep 8
@@ -168,8 +174,8 @@ systemctl --user show gdrive-daemon.service -p ActiveState -p MainPID -p NRestar
 busctl --user call com.gdrive.Client /com/gdrive/Client com.gdrive.Daemon1 GetStatus
 ```
 
-Expected: `enabled`, one symlink per unit in `graphical-session.target.wants/`,
-`PartOf=graphical-session.target` for both, then `ActiveState=active` with
+Expected: `enabled`, symlink in `graphical-session.target.wants/`,
+`PartOf=graphical-session.target`, then `ActiveState=active` with
 `NRestarts=1` and a fresh `MainPID` after the kill.
 
 > `setup.sh` runs **without sudo** and only touches your `~/.local`, `~/.config`, and the user-scoped systemd services. No root privileges required.
@@ -224,12 +230,11 @@ Click the Google Drive icon in the system tray to open the iconified menu: sync,
 ## Useful commands
 
 ```bash
-# Run the app directly
-python3 gdrive-app.py
+# Run the native UI directly
+./native/gdrive-ui/target/release/gdrive-ui
 
-# Restart the sync engine / the tray icon
+# Restart the sync engine and integrated tray
 systemctl --user restart gdrive-daemon.service
-systemctl --user restart gdrive-tray.service
 
 # Tail the logs
 tail -f ~/.config/gdrive/debug.log
@@ -252,8 +257,8 @@ rclone bisync gdrive:/ ~/GoogleDrive --resync --resync-mode newer
 ### The tray icon does not appear
 
 ```bash
-systemctl --user status gdrive-tray.service
-systemctl --user restart gdrive-tray.service
+systemctl --user status gdrive-daemon.service
+systemctl --user restart gdrive-daemon.service
 ```
 
 ### The app opens a dialog asking to configure rclone
@@ -281,10 +286,10 @@ nautilus -q  # Restart Nautilus
 
 ### The app does not start
 
-Verify the GTK4 bindings:
+Verify GTK4 and libadwaita libraries are installed and check the binary link table:
 
 ```bash
-python3 -c "import gi; gi.require_version('Gtk','4.0'); gi.require_version('Adw','1'); print('OK')"
+ldd ~/.local/bin/gdrive-ui | grep "not found" || echo "OK"
 ```
 
 ---
@@ -318,40 +323,29 @@ If you want to significantly increase the transfer and listing speeds in this cl
 
 ```
 GDrive/
-├── gdrive-app.py            # GTK4 entry point (thin)
-├── gdrive-tray.py           # GTK3 tray daemon
-├── launch.sh                # Launcher (daemon + app + tray)
-├── setup.sh                 # User install (icons, .desktop, systemd, daemon)
+├── launch.sh                # Launcher (daemon + native GTK4 UI)
+├── setup.sh                 # User install (binaries, icons, .desktop, systemd, Nautilus)
 ├── install.sh               # Retired root installer (kept in the tree, not shipped in the .deb)
-├── build-deb.sh             # Builds the .deb: app, daemon, icons, desktop entries
-├── tools/check-deb.sh       # Asserts the built .deb actually contains a runnable app
+├── build-deb.sh             # Builds the .deb: gdrive-daemon, gdrive-ui, icons, desktop entries
+├── tools/check-deb.sh       # Asserts the built .deb actually contains runnable ELF binaries
 ├── DEBIAN/                  # control, postinst, postrm
 ├── verify.sh                # Verifies the installation (packaged or per-user)
 ├── Makefile                 # Commands: build, check-deb, install, verify, uninstall
-├── native/                  # Native core (Rust) — the sync engine + D-Bus daemon
-│   ├── gdrive-core/         # Rust crate: config, sync (rclone bisync), logging, i18n, daemon
-│   └── gdrive-ui/           # Rust port of the GTK4 window — work in progress, not shipped yet
-├── gdrive/                  # Main package (modules)
-│   ├── config.py            # DEFAULTS, load/save
-│   ├── constants.py         # APP_ID, versions, Google palette
-│   ├── daemon_client.py     # D-Bus client for the native daemon
-│   ├── helpers.py           # rclone, logging, autostart, notifications
-│   ├── widgets.py           # SidebarButton, StatusBadge, ConfirmDialog
-│   ├── theme.py             # CSS loader
-│   ├── window.py            # DriveWindow (sidebar + toasts + shortcuts)
-│   └── pages/               # Six pages (status, account, sync, selective, settings, activity)
-├── .github/workflows/ci.yml # CI: Rust (fmt + clippy + test) + Python syntax + .deb contents
+├── native/
+│   ├── gdrive-core/         # Rust core + daemon + integrated ksni tray (gdrive-daemon)
+│   └── gdrive-ui/           # Native Rust GTK4/libadwaita window (gdrive-ui / gdrive)
+├── .github/workflows/ci.yml # CI: guard + Rust core + Rust UI + Nautilus + .deb contents
 ├── theme/theme.css          # CSS with Google identity (animations, gradients)
 ├── icons/                   # google-drive.svg + Lucide symbolic theme
 ├── desktop-files/           # .desktop templates
-└── nautilus-extension/      # Python extension for Nautilus
+└── nautilus-extension/      # Python extension for Nautilus + unit tests
 ```
 
 ---
 
 ## Versioning
 
-- **Version**: 1.2.0
+- **Version**: 2.0.0
 - **Compatibility**: Ubuntu 22.04 LTS+
 - **License**: see the [LICENSE](LICENSE) file
 
@@ -359,55 +353,47 @@ GDrive/
 
 ## Architecture
 
-The heavy lifting (sync, config, logging, i18n) now lives in a **native Rust
-core** (`native/gdrive-core/`) that runs as a D-Bus daemon (`gdrive-daemon`).
-The GTK4 UI and the GTK3 tray talk to it over D-Bus through
-`gdrive/daemon_client.py` (no third-party Python deps). `rclone` is still the
-transfer engine, orchestrated by the Rust daemon.
+The entire client is native **Rust**:
 
-See [`native/gdrive-core/README.md`](native/gdrive-core/README.md) for the daemon
-API, the D-Bus interfaces and signals.
+- **`native/gdrive-core/` (`gdrive-daemon`)** — owns sync (`rclone bisync` with multi-pair support, automatic sibling subpath exclusion, and `--drive-stop-on-upload-limit`), `inotify` watcher, config, rotating logs, ES/EN i18n, the D-Bus service (`com.gdrive.Client`), and the integrated `ksni` StatusNotifierItem tray icon.
+- **`native/gdrive-ui/` (`gdrive-ui` / `gdrive`)** — native GTK4/libadwaita six-page window talking to `gdrive-daemon` over D-Bus via GIO.
+- **`nautilus-extension/`** — standalone `nautilus-python` contextual menu extension.
+
+See [`native/gdrive-core/README.md`](native/gdrive-core/README.md) for the daemon API, the D-Bus interfaces and signals.
 
 ---
 
 ## Development
 
-### Native core (Rust)
+### Native core & daemon (Rust)
 
 ```bash
 cd native/gdrive-core
-cargo fmt --all -- --check    # formatting
-cargo clippy --all-targets --all-features --locked -- -D warnings  # lints
-cargo test                    # tests
-cargo build --release         # generates target/release/gdrive-daemon
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked
 ```
 
-The crate follows [Apollo's Rust best practices](https://github.com/apollographql/rust-best-practices):
-`thiserror` for typed errors, `#![deny(missing_docs)]`, import grouping via
-`rustfmt.toml`, and Clippy lints configured in `Cargo.toml`. The toolchain is
-pinned to `stable` with `rustfmt` + `clippy` via `native/gdrive-core/rust-toolchain.toml`.
-
-### Native UI (Rust, in progress)
-
-`native/gdrive-ui/` is an early port of the Python window to `gtk4` +
-`libadwaita`. It compiles and talks to the same D-Bus daemon, but it is not
-installed, packaged, or covered by CI — the shipped UI is still
-`gdrive-app.py` + `gdrive/`. Treat it as a contribution target, not a release
-artifact.
+### Native GTK4 UI (Rust)
 
 ```bash
 cd native/gdrive-ui
-cargo check --all-targets --locked
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --locked
+cargo build --release --locked
 ```
+
+Both crates follow [Apollo's Rust best practices](https://github.com/apollographql/rust-best-practices):
+`thiserror` for typed errors, `#![deny(missing_docs)]`, `#![forbid(unsafe_code)]`, and Clippy lints configured in `Cargo.toml`.
 
 ### CI
 
 GitHub Actions (`.github/workflows/ci.yml`) runs on every push and PR: an
 identity & secret guard over the pushed commits (`tools/secret-scan.sh`), Rust
-`fmt` + `clippy -D warnings` + tests + release build for `gdrive-core`, and
-Python syntax verification. The same guard runs locally on commit and push once
-`setup.sh` has installed the hooks — a pushed commit cannot be taken back, so
-the check belongs before the push.
+`fmt` + `clippy -D warnings` + tests + release build for both `gdrive-core` and
+`gdrive-ui`, Nautilus extension tests, and `.deb` package verification.
 
 ### Contributing
 

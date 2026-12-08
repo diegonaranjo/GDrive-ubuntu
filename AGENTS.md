@@ -8,8 +8,9 @@ development workflow and contribution process.
 
 ## Project
 
-**GDrive** — a Google Drive desktop client for Ubuntu. GTK4/libadwaita window +
-GTK3 system-tray daemon + `rclone` synchronization, driven by a native Rust core.
+**GDrive** — a Google Drive desktop client for Ubuntu. Pure-Rust GTK4/libadwaita
+window (`gdrive-ui`) + Rust sync engine with integrated `ksni` StatusNotifierItem
+tray (`gdrive-daemon`) + `rclone` synchronization.
 
 - **App ID**: `com.gdrive.Client` (daemon) / `com.gdrive.ClientUI` (window)
 - **Config**: `~/.config/gdrive/settings.json`
@@ -20,18 +21,16 @@ GTK3 system-tray daemon + `rclone` synchronization, driven by a native Rust core
 ## Architecture
 
 ```
-gdrive-app.py          # GTK4/libadwaita — main window (6 pages)
-gdrive-tray.py         # GTK3/AppIndicator3 — system tray icon
-launch.sh              # launches daemon + tray + window
-install.sh             # system install (requires root)
-build-deb.sh           # builds the .deb: app, daemon, icons, desktop entries
-tools/check-deb.sh     # asserts the built .deb contains a runnable app
+launch.sh              # launches gdrive-daemon + gdrive-ui
+install.sh             # retired root installer (kept in tree, not packaged)
+build-deb.sh           # builds the .deb: gdrive-daemon, gdrive-ui, icons, desktop entries
+tools/check-deb.sh     # asserts the built .deb contains runnable Rust ELF binaries
 verify.sh              # verifies the installation (packaged or per-user)
 Makefile               # build / check-deb / install / verify / uninstall targets
-native/gdrive-core/    # native Rust core: config, sync (rclone bisync), logging, i18n, D-Bus daemon
-native/gdrive-ui/      # Rust port of the GTK4 window (WIP: compiles, not installed, not in CI)
-DEBIAN/                # control (version + arch placeholder), postinst, postrm
-nautilus-extension/    # Python Nautilus extension (context menu)
+native/gdrive-core/    # native Rust core: config, sync (rclone bisync multi-pair), logging, i18n, D-Bus daemon + ksni tray
+native/gdrive-ui/      # native Rust GTK4/libadwaita window (6 pages, GIO D-Bus client)
+DEBIAN/                # control (version 2.0.0 + arch placeholder), postinst, postrm
+nautilus-extension/    # standalone Python Nautilus extension (context menu) + unit tests
 icons/                 # google-drive.svg + Lucide theme
 desktop-files/         # .desktop launchers (`@GDRIVE_LAUNCHER@` resolved by build-deb.sh)
 ```
@@ -43,75 +42,60 @@ without knowing which file wins:
 
 | What | `.deb` (system-wide) | `./setup.sh` (per user) |
 | ---- | -------------------- | ----------------------- |
-| App + theme | `/usr/share/gdrive/` | run from the clone |
-| Entry points | `/usr/bin/gdrive`, `/usr/bin/gdrive-daemon` | `~/.local/bin/gdrive-daemon` |
+| Theme & icons | `/usr/share/gdrive/`, `/usr/share/icons/hicolor/` | `~/.local/share/icons/hicolor/` |
+| Entry points | `/usr/bin/gdrive`, `/usr/bin/gdrive-ui`, `/usr/bin/gdrive-daemon` | `~/.local/bin/gdrive`, `~/.local/bin/gdrive-ui`, `~/.local/bin/gdrive-daemon` |
 | Nautilus extension | `/usr/share/nautilus-python/extensions/` | `~/.local/share/nautilus-python/extensions/` |
-| systemd user units | **never** (a postinst runs as root and cannot write `~/.config/systemd/user` for the real user) | `~/.config/systemd/user/` |
+| systemd user unit | **never** (a postinst runs as root and cannot write `~/.config/systemd/user` for the real user) | `~/.config/systemd/user/gdrive-daemon.service` |
 
 - `DEBIAN/control` carries `Architecture: any` as a placeholder; `build-deb.sh`
-  substitutes `dpkg --print-architecture`, because the package ships a compiled
-  daemon and `all` would be a lie.
-- `Depends` lists what the code actually imports. `gnome-online-accounts` and
-  `gir1.2-goa-1.0` were removed when GOA 3.58 dropped Drive file support: the
-  account lives in rclone's configuration.
-- `tools/check-deb.sh` is the guard against the regression this package had:
-  it installed cleanly and contained no application code, no daemon and an
-  `Exec` pointing at `RUTA_DEL_PROYECTO`. It fails on a missing payload path, a
-  non-ELF daemon, an unresolved placeholder, a retired dependency, `__pycache__`
-  or an `Architecture: all`.
+  substitutes `dpkg --print-architecture`.
+- `Depends` lists native GTK4/libadwaita runtime libs (`libgtk-4-1`,
+  `libadwaita-1-0`), `rclone`, and `python3-nautilus` for the Nautilus
+  extension. Legacy Python UI/tray packages (`python3-gi`,
+  `gir1.2-ayatanaappindicator3-0.1`, `gnome-online-accounts`) were removed.
+- `tools/check-deb.sh` asserts the `.deb` contains both ELF binaries, resolved
+  desktop entries, zero placeholders, zero retired dependencies, and zero
+  legacy Python UI files.
 - `install.sh` is the retired root installer. It stays in the tree but is not
-  shipped in the package, and `make install` now installs the `.deb`.
+  shipped in the package, and `make install` installs the `.deb`.
 
 ### Architecture decisions
 
-- **Separate processes**: `AyatanaAppIndicator3` is GTK3-only and cannot coexist
-  with GTK4 in the same process.
-- **Tray and engine via systemd**: `gdrive-tray.service` and
-  `gdrive-daemon.service` (user services, generated by `setup.sh`).
-- **Defaults**: `DEFAULTS` dict in `gdrive/config.py` (~30 options).
+- **Integrated tray in `gdrive-daemon`**: `ksni` speaks `StatusNotifierItem`
+  directly over D-Bus (`org.kde.StatusNotifierWatcher`) without GTK3 or Python,
+  eliminating the separate `gdrive-tray.service` process (~55 MB RSS saved).
+- **Single supervised service**: `gdrive-daemon.service` supervises the engine
+  and tray (`Restart=on-failure`, `PartOf=graphical-session.target`).
+- **Multi-pair bisync & sibling exclusion**: `Config.sync_pairs` allows
+  additional bidirectional `(local_path, remote_path)` pairs alongside `sync_dir`.
+  `SyncEngine` automatically adds `--exclude /<subpath>/**` to parent pairs and
+  passes `--drive-stop-on-upload-limit` so Google Drive's 750 GB/day upload
+  limit stops cleanly without breaking independent pairs.
 - **Logging**: `log_write()` with rotation, levels (error/info/debug/trace),
-  export to zip. Stamps are **local time** on both sides (Python
-  `time.strftime`, Rust `chrono::Local`); a UTC stamp here would sit hours away
-  from the rclone output embedded in the same lines. **Both** `debug.log` and
-  `activity.log` rotate at `log_max_size_mb` (they did not always: activity.log
-  reached 46 MB because only debug.log rotated), and an activity entry is
-  flattened to one capped line — the full rclone detail belongs in debug.log,
-  and one legacy run once wrote a 23 MB multi-line entry there.
-- **Config dir override**: `GDRIVE_CONFIG_DIR` is honored by both the Rust core
-  (`config_home()`) and the Python package (`gdrive/config.py`), so the UI, the
-  daemon and the tests can be pointed at one isolated directory.
-- **Native Rust core**: the `gdrive-daemon` binary performs synchronization and
-  is exposed over D-Bus (`com.gdrive.Client`, path `/com/gdrive/Client`). The
-  GTK4 UI and the tray talk to it via `gdrive/daemon_client.py`.
+  export to zip. Stamps use local time (`chrono::Local`). Both `debug.log` and
+  `activity.log` rotate at `log_max_size_mb`, and activity entries flatten to
+  one 400-char line.
+- **Config dir override**: `GDRIVE_CONFIG_DIR` is honored by both `gdrive-core`
+  and `gdrive-ui`, so UI, daemon, and tests can run against isolated state.
+- **Native Rust UI (`gdrive-ui`)**: talks to `gdrive-daemon` over D-Bus
+  (`com.gdrive.Client`, path `/com/gdrive/Client`). Closing the window exits the
+  GTK4 process to free UI RAM while `gdrive-daemon` keeps syncing and running
+  the tray.
 
 ---
 
 ## Rules
 
-### GTK3 vs GTK4
-
-`gdrive-app.py` uses GTK4/libadwaita; `gdrive-tray.py` uses GTK3/AppIndicator3.
-**Never mix GTK versions in the same process.**
-
-GTK4 idioms:
-
-- `append()`, `set_margin_end()`, `set_hexpand()`
-
-GTK3 idioms:
-
-- `pack_start()`, `pack_end()`, `set_margin_right()`, `set_margin_left()`
-
-### Rust (`native/gdrive-core/`)
+### Rust (`native/gdrive-core/` and `native/gdrive-ui/`)
 
 Apply the [Apollo GraphQL Rust Best
 Practices](https://github.com/apollographql/rust-best-practices):
 
-1. **Typed errors** with `thiserror` (`src/error.rs`); never `Result<T, String>`.
+1. **Typed errors** with `thiserror`; never `Result<T, String>`.
 2. **No `unwrap`/`expect` in production code.** `Mutex::lock().unwrap()` is
    tolerated for poisoning recovery (documented rationale).
-3. **Document every public item** (`#![deny(missing_docs)]`; the `daemon` module
-   allows `missing_docs` because zbus's `#[interface]` macro generates
-   undocumented public glue).
+3. **Document every public item** (`#![deny(missing_docs)]`, `#![forbid(unsafe_code)]`;
+   `daemon` allows `missing_docs` for zbus's `#[interface]` macro).
 4. **Import order** `std` → external → crate (enforced manually; rustfmt's
    unstable import grouping is intentionally not used).
 5. **Lints** in `Cargo.toml` `[lints]`; CI runs
@@ -169,67 +153,62 @@ Custom SVGs using Google Drive colors:
 
 ---
 
-## App pages (`gdrive-app.py`)
+## App pages (`native/gdrive-ui/src/`)
 
-1. **Status** (`StatusPage`) — sync status, info, sync/pause buttons
-2. **Account** (`AccountPage`) — email, storage bar (rclone `about`)
-3. **Synchronization** (`SyncSettingsPage`) — folder, mode, interval, bandwidth, threads
-4. **Folders** (`SelectiveSyncPage`) — selective sync via rclone folders
-5. **Settings** (`SettingsPage`) — general, network, cache, encryption, logs, about
-6. **Activity** (`ActivityPage`) — activity log
+1. **Status** (`status.rs`) — sync status, last sync, files synced, errors, speed, sync/pause buttons
+2. **Account** (`account.rs`) — email, storage bar (`rclone about`)
+3. **Synchronization** (`sync_settings.rs`) — primary folder, additional bidirectional pairs, mode, interval, bandwidth, threads
+4. **Folders** (`selective.rs`) — selective sync via `rclone lsd`
+5. **Settings** (`settings.rs`) — general, language, network, cache, encryption, logs, about
+6. **Activity** (`activity.rs`) — activity log (128 KB tail reader)
 
 ### Sidebar
 
-- `Gtk.Paned` with a `Gtk.Box` sidebar (170px, `hexpand=False`) + separator + content
-- `SidebarButton` widgets with the `.sidebar-item` CSS class
-- Direct navigation via `content_box` (remove the old child, add the new one)
+- Horizontal box with sidebar (170px, `hexpand=False`) + separator + content
+- `SidebarButton` widgets (`widgets.rs`) with the `.sidebar-item` CSS class and `.status-dot`
+- Direct navigation via `content_box`
 
 ---
 
 ## Configuration (`~/.config/gdrive/settings.json`)
 
-~30 options; see `DEFAULTS` in `gdrive/config.py`. Key options:
+~30 options; see `defaults()` in `native/gdrive-ui/src/config.rs` and `Config::default()` in `native/gdrive-core/src/config.rs`. Key options:
 
-- `sync_dir`: destination folder (default `~/GoogleDrive`)
+- `sync_dir`: primary local sync folder (default `~/GoogleDrive`)
+- `sync_pairs`: array of `{ local_path, remote_path, enabled }` extra pairs
 - `sync_interval`: `manual`, `5min`, `15min`, `30min`, `1hr`
-- `sync_mode`: `mirror`, `stream`, `selective`
+- `sync_mode`: `mirror`, `selective`
 - `paused`: boolean
 - `bandwidth_limit`: empty string = no limit
 - `logging_enabled`, `log_level`, `log_rotate`, `log_max_size_mb`, `log_max_files`
 
 ---
 
-## systemd services
+## systemd service
 
 ```bash
-# Sync engine (Rust daemon)
+# Sync engine + integrated SNI tray (Rust daemon)
 systemctl --user status gdrive-daemon.service
 systemctl --user restart gdrive-daemon.service
 systemctl --user enable gdrive-daemon.service
-
-# Tray icon
-systemctl --user status gdrive-tray.service
-systemctl --user restart gdrive-tray.service
-systemctl --user enable gdrive-tray.service
 ```
 
-`setup.sh` generates both units under `~/.config/systemd/user/` with this
-clone's absolute paths. `gdrive-daemon.service` supervises the engine
-(`Restart=on-failure`, `PartOf=graphical-session.target`), so `rclone` children
-stay in the unit's cgroup and a crash restarts without the UI noticing. When
-the unit exists, `launch.sh` and `gdrive/helpers.py::start_daemon_service()`
-start the engine through systemd instead of spawning a second copy; the spawned
-copy would exit **0** anyway, because a duplicate losing the D-Bus name is the
-intended singleton behavior, not a fault (that is what keeps
-`Restart=on-failure` from looping).
+`setup.sh` generates `gdrive-daemon.service` under `~/.config/systemd/user/`
+(and retires any legacy `gdrive-tray.service`). `gdrive-daemon.service`
+supervises the engine and integrated tray (`Restart=on-failure`,
+`PartOf=graphical-session.target`), so `rclone` children stay in the unit's
+cgroup and a crash restarts cleanly. When the unit exists, `launch.sh` and
+`gdrive-ui` start the engine through systemd instead of spawning an unsupervised
+copy; a duplicate copy exits **0** cleanly when another owner already holds
+`com.gdrive.Client`.
 
-### Verifying the services
+### Verifying the service
 
 ```bash
-systemctl --user is-enabled gdrive-daemon.service gdrive-tray.service
+systemctl --user is-enabled gdrive-daemon.service
 ls ~/.config/systemd/user/graphical-session.target.wants/ | grep gdrive
 ls ~/.config/systemd/user/default.target.wants/ | grep gdrive   # must print nothing
-systemctl --user show gdrive-daemon.service gdrive-tray.service -p Id -p PartOf
+systemctl --user show gdrive-daemon.service -p Id -p PartOf
 systemctl --user kill -s KILL gdrive-daemon.service; sleep 8
 systemctl --user show gdrive-daemon.service -p ActiveState -p MainPID -p NRestarts
 ```
@@ -307,8 +286,8 @@ the push.
 ## Useful commands
 
 ```bash
-# Run the app
-python3 gdrive-app.py
+# Run the native UI
+./native/gdrive-ui/target/release/gdrive-ui
 
 # Build the package and assert its contents
 make build && make check-deb        # or: tools/check-deb.sh build/*.deb
@@ -316,10 +295,7 @@ make build && make check-deb        # or: tools/check-deb.sh build/*.deb
 # Verify the installation (packaged .deb or the per-user setup.sh one)
 ./verify.sh
 
-# Restart the tray
-systemctl --user restart gdrive-tray.service
-
-# Restart the sync engine
+# Restart the sync engine & integrated tray
 systemctl --user restart gdrive-daemon.service
 
 # Watch logs

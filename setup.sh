@@ -1,16 +1,15 @@
 #!/bin/bash
 #
-# setup.sh — User installation for GDrive
+# setup.sh — User installation for GDrive (pure Rust daemon + tray + GTK4 UI)
 #
 # Run after cloning the repository. NO sudo. It installs:
 #   - Icons (google-drive + Lucide) into ~/.local/share/icons
+#   - Native Rust binaries (gdrive-daemon + gdrive-ui + gdrive) into ~/.local/bin
 #   - Nautilus extension into ~/.local/share/nautilus-python/extensions
-#   - User systemd services gdrive-daemon.service and gdrive-tray.service
+#   - User systemd service gdrive-daemon.service (includes integrated SNI tray)
+#   - Retires legacy gdrive-tray.service if present
 #   - commit/push guards through core.hooksPath (tools/githooks)
-#   - .desktop launcher for the applications menu (with this clone's real path)
-#
-# Usage:
-#   git clone <repo> ~/GDrive && cd ~/GDrive && ./setup.sh
+#   - .desktop launcher for the applications menu
 #
 set -e
 
@@ -23,42 +22,33 @@ log()  { echo -e "${GREEN}[✓]${NC} $1"; }
 warn() { echo -e "${YELLOW}[!]${NC} $1"; }
 
 # ── 1. Check dependencies ───────────────────────────────────────────────────
-check_dep() {
-    if ! command -v "$1" >/dev/null 2>&1 && ! python3 -c "import gi; gi.require_version('$2','$3')" 2>/dev/null; then
-        warn "Missing dependency: $1 (gi $2 $3). Install it before continuing."
-    fi
-}
-
-log "Comprobando dependencias..."
-python3 -c "import gi; gi.require_version('Gtk','4.0'); gi.require_version('Adw','1')" 2>/dev/null \
-    || { warn "Falta GTK4/libadwaita. Instala: sudo apt install gtk4 libadwaita-1 gir1.2-gtk-4.0 gir1.2-adw-1"; }
+log "Checking runtime dependencies..."
 command -v rclone >/dev/null 2>&1 \
-    || warn "Falta rclone. Instala desde https://rclone.org/install/"
-python3 -c "import gi; gi.require_version('AyatanaAppIndicator3','0.1')" 2>/dev/null \
-    || warn "Falta AppIndicator3 (tray). Instala: sudo apt install gir1.2-ayatanaappindicator3-0.1"
+    || warn "Missing rclone. Install from https://rclone.org/install/"
+ldconfig -p 2>/dev/null | grep -q 'libgtk-4\.so' \
+    || warn "Missing libgtk-4-1. Install: sudo apt install libgtk-4-1 libadwaita-1-0"
+ldconfig -p 2>/dev/null | grep -q 'libadwaita-1\.so' \
+    || warn "Missing libadwaita-1-0. Install: sudo apt install libadwaita-1-0"
 
 # ── 2. Icons ────────────────────────────────────────────────────────────────
 ICONS_DIR="$HOME/.local/share/icons/hicolor/scalable"
 log "Installing icons in $ICONS_DIR ..."
 mkdir -p "$ICONS_DIR"/{actions,places,status,mimetypes,categories}
 
-# Main icon in places (for the .desktop and the tray)
 cp -f "$PROJECT_DIR/icons/google-drive.svg" "$ICONS_DIR/places/google-drive.svg"
-
-# GDrive status icons
 cp -f "$PROJECT_DIR"/icons/gdrive-*.svg "$ICONS_DIR/status/" 2>/dev/null || true
 
-# Lucide symbolic icons
 if [ -d "$PROJECT_DIR/icons/lucide" ]; then
     find "$PROJECT_DIR/icons/lucide" -name '*.svg' -exec cp -f {} "$ICONS_DIR/actions/" \; 2>/dev/null || true
 fi
 gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
 log "Icons installed"
 
-# ── 2b. Native daemon (Rust) ────────────────────────────────────────────────
-log "Installing daemon (gdrive-daemon)..."
+# ── 2b. Native Rust binaries (daemon + UI) ──────────────────────────────────
 BIN_DIR="$HOME/.local/bin"
 mkdir -p "$BIN_DIR"
+
+log "Installing daemon (gdrive-daemon)..."
 DAEMON_SRC=""
 for cand in \
     "$PROJECT_DIR/native/gdrive-core/target/release/gdrive-daemon" \
@@ -72,8 +62,25 @@ if [ -n "$DAEMON_SRC" ]; then
     log "Daemon installed at $BIN_DIR/gdrive-daemon"
 else
     warn "gdrive-daemon binary not found. Build it with:"
-    warn "  cd native/gdrive-core && cargo build --release"
-    warn "  ./setup.sh   (then run it again)"
+    warn "  cd native/gdrive-core && cargo build --release --locked"
+fi
+
+log "Installing GTK4 UI (gdrive-ui)..."
+UI_SRC=""
+for cand in \
+    "$PROJECT_DIR/native/gdrive-ui/target/release/gdrive-ui" \
+    "$PROJECT_DIR/native/gdrive-ui/target/debug/gdrive-ui"
+do
+    [ -x "$cand" ] && UI_SRC="$cand" && break
+done
+if [ -n "$UI_SRC" ]; then
+    cp -f "$UI_SRC" "$BIN_DIR/gdrive-ui"
+    chmod +x "$BIN_DIR/gdrive-ui"
+    ln -sf gdrive-ui "$BIN_DIR/gdrive"
+    log "UI installed at $BIN_DIR/gdrive-ui (and $BIN_DIR/gdrive)"
+else
+    warn "gdrive-ui binary not found. Build it with:"
+    warn "  cd native/gdrive-ui && cargo build --release --locked"
 fi
 
 # ── 3. Nautilus extension ───────────────────────────────────────────────────
@@ -84,20 +91,24 @@ if [ -d "$PROJECT_DIR/nautilus-extension" ]; then
     cp -f "$PROJECT_DIR/nautilus-extension/goa_drive.py" "$NAUT_EXT_DIR/"
 fi
 
-# ── 4. User systemd services (daemon + tray) ────────────────────────────────
+# ── 4. User systemd service (daemon with integrated tray) ───────────────────
 SYSTEMD_DIR="$HOME/.config/systemd/user"
-log "Installing systemd user services in $SYSTEMD_DIR ..."
+log "Installing systemd user service in $SYSTEMD_DIR ..."
 mkdir -p "$SYSTEMD_DIR"
 
-# The sync engine is supervised so a crash restarts it on its own. launch.sh and
-# the UI's _ensure_daemon() look for this unit and start it instead of spawning
-# an unsupervised copy of themselves.
+# Retire the legacy GTK3 tray service if an earlier setup installed it.
+if systemctl --user list-unit-files gdrive-tray.service >/dev/null 2>&1 || [ -f "$SYSTEMD_DIR/gdrive-tray.service" ]; then
+    systemctl --user disable --now gdrive-tray.service >/dev/null 2>&1 || true
+    rm -f "$SYSTEMD_DIR/gdrive-tray.service"
+    log "Retired legacy gdrive-tray.service (tray is now integrated in gdrive-daemon)"
+fi
+
 DAEMON_EXEC="$BIN_DIR/gdrive-daemon"
 [ -x "$DAEMON_EXEC" ] || DAEMON_EXEC="$DAEMON_SRC"
 if [ -n "$DAEMON_EXEC" ] && [ -x "$DAEMON_EXEC" ]; then
     cat > "$SYSTEMD_DIR/gdrive-daemon.service" <<EOF
 [Unit]
-Description=GDrive native daemon (rclone sync engine)
+Description=GDrive native daemon and tray (rclone sync engine)
 After=graphical-session.target
 PartOf=graphical-session.target
 
@@ -114,22 +125,8 @@ else
     warn "No daemon binary found: gdrive-daemon.service was not installed."
 fi
 
-cat > "$SYSTEMD_DIR/gdrive-tray.service" <<EOF
-[Unit]
-Description=GDrive Tray Icon
-After=graphical-session.target
-PartOf=graphical-session.target
-
-[Service]
-ExecStart=/usr/bin/python3 $PROJECT_DIR/gdrive-tray.py
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=graphical-session.target
-EOF
 systemctl --user daemon-reload
-log "Enable them with: systemctl --user enable --now gdrive-daemon.service gdrive-tray.service"
+log "Enable it with: systemctl --user enable --now gdrive-daemon.service"
 
 # ── 5. Git hooks: identity and secret guard ─────────────────────────────────
 if git -C "$PROJECT_DIR" rev-parse --git-dir >/dev/null 2>&1; then
@@ -143,6 +140,8 @@ fi
 APPS_DIR="$HOME/.local/share/applications"
 log "Installing launcher in $APPS_DIR ..."
 mkdir -p "$APPS_DIR"
+UI_LAUNCHER="$BIN_DIR/gdrive-ui"
+[ -x "$UI_LAUNCHER" ] || UI_LAUNCHER="$PROJECT_DIR/launch.sh"
 cat > "$APPS_DIR/gdrive.desktop" <<EOF
 [Desktop Entry]
 Version=1.0
@@ -150,7 +149,7 @@ Type=Application
 Name=Google Drive
 Comment=Google Drive desktop client
 Comment[es]=Cliente de escritorio para Google Drive
-Exec=bash $PROJECT_DIR/launch.sh
+Exec=$UI_LAUNCHER
 Icon=google-drive
 Terminal=false
 Categories=Utility;FileTools;Network;
@@ -177,5 +176,5 @@ echo "  Default sync folder:  \$HOME/GoogleDrive"
 echo "  Configuration:        ~/.config/gdrive/settings.json"
 echo
 echo "  Start the app now:    bash $PROJECT_DIR/launch.sh"
-echo "  Start on login:       systemctl --user enable --now gdrive-daemon.service gdrive-tray.service"
+echo "  Start on login:       systemctl --user enable --now gdrive-daemon.service"
 echo

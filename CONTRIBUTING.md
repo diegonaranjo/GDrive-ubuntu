@@ -1,9 +1,10 @@
 # Contributing to GDrive
 
 Thank you for your interest in contributing! GDrive is a Google Drive desktop
-client for Ubuntu built with a GTK4/libadwaita Python UI and a native Rust
-core. This guide helps you set up a development environment and explains the
-conventions we follow.
+client for Ubuntu built in Rust with a native GTK4/libadwaita UI (`gdrive-ui`),
+an integrated `ksni` StatusNotifierItem tray inside `gdrive-daemon`, and a
+`nautilus-python` extension. This guide helps you set up a development
+environment and explains the conventions we follow.
 
 ## Code of Conduct
 
@@ -16,7 +17,7 @@ tolerated.
 ### Prerequisites
 
 - Ubuntu 22.04 LTS+ (or any distro shipping GNOME and GTK 4.10+)
-- Python 3.10+
+- `libgtk-4-dev` and `libadwaita-1-dev` (to compile `native/gdrive-ui`)
 - `rclone` ([install](https://rclone.org/install/))
 - A stable Rust toolchain with `rustfmt` and `clippy` (see below)
 
@@ -47,50 +48,37 @@ inside `native/gdrive-core/`.
 ## Project layout
 
 ```
-gdrive-app.py            # GTK4/libadwaita main window (entry point)
-gdrive-tray.py           # GTK3/AppIndicator3 system-tray daemon
-gdrive/                  # Python package (pages, config, D-Bus client, helpers)
-native/gdrive-core/      # Rust core: config, sync (rclone bisync), logging, i18n, D-Bus daemon
-launch.sh                # launches daemon + tray + window
+native/gdrive-core/      # Rust core: config, sync (rclone bisync), logging, i18n, D-Bus daemon + ksni tray
+native/gdrive-ui/        # Rust GTK4/libadwaita desktop window (6 pages)
+nautilus-extension/      # Standalone Python Nautilus context-menu extension + tests
+launch.sh                # launches daemon + native UI
 setup.sh                 # user-scoped install
 build-deb.sh             # builds the .deb package
 ```
 
 ### Architecture at a glance
 
-The heavy lifting (sync, config, logging, i18n) lives in the Rust core and runs
-as a D-Bus daemon (`gdrive-daemon`). The Python UI and tray talk to it over
-D-Bus through [`gdrive/daemon_client.py`](gdrive/daemon_client.py). `rclone` is
-the transfer engine, orchestrated by the daemon.
-
-> **GTK versions must never be mixed in the same process.** `gdrive-app.py` is
-> GTK4/libadwaita; `gdrive-tray.py` is GTK3/AppIndicator3. Keep them as separate
-> processes.
+The entire desktop client is written in Rust (`gdrive-daemon` for sync, watcher,
+logging, D-Bus service, and `ksni` tray; `gdrive-ui` for the GTK4/libadwaita
+window communicating over D-Bus via GIO). `rclone` remains the transfer engine
+orchestrated by the daemon.
 
 ## Development workflow
 
-### Rust core
+### Rust core & UI
 
 ```bash
-cd native/gdrive-core
-
-cargo fmt --all -- --check           # formatting
-cargo clippy --all-targets --all-features --locked -- -D warnings   # linting (strict)
-cargo test                           # tests
-cargo build --release                # generates target/release/gdrive-daemon
+for crate in native/gdrive-core native/gdrive-ui; do
+    (cd "$crate" && \
+        cargo fmt --all -- --check && \
+        cargo clippy --all-targets --all-features --locked -- -D warnings && \
+        cargo test --locked && \
+        cargo build --release --locked)
+done
 ```
 
-All four steps must pass in green before opening a pull request. The CI runs
-exactly these checks (plus a Python syntax check).
-
-### Python UI
-
-```bash
-python3 -m py_compile gdrive/*.py gdrive/pages/*.py gdrive-app.py gdrive-tray.py
-```
-
-For local UI testing, launch with `bash launch.sh` (it starts the native
-daemon, the tray and the window).
+For local UI testing, launch with `bash launch.sh` (it ensures the native daemon
+and tray are running and opens `gdrive-ui`).
 
 ## Coding conventions
 
@@ -102,17 +90,12 @@ Handbook](https://github.com/apollographql/rust-best-practices). In brief:
 - **Typed errors** via `thiserror` (see `native/gdrive-core/src/error.rs`); no
   `Result<T, String>`.
 - **No `unwrap`/`expect` in production code.** `Mutex::lock().unwrap()` is
-  tolerated for posioning recovery (documented).
-- **Document all public items** — the crate uses `#![deny(missing_docs)]`.
+  tolerated for poisoning recovery (documented).
+- **Document all public items** — both crates enforce `#![deny(missing_docs)]` and
+  `#![forbid(unsafe_code)]`.
 - **Import order** `std` → external → crate (enforced manually; `rustfmt`'s
   unstable import grouping is intentionally not used).
 - **Lints** are configured in `Cargo.toml` under `[lints]` and checked by CI.
-
-### Python
-
-- GTK4 and GTK3 APIs are never mixed in one process (see above).
-- Configuration reads/writes go through the `DEFAULTS` + `load_config`/
-  `save_config` helpers in `gdrive/config.py`.
 
 ### Language
 
@@ -189,10 +172,10 @@ gets through is still yours to explain, because it cannot be taken back.
 
 ## Testing
 
-- Rust: `cargo test` in `native/gdrive-core/`. Add a test for every bug fix and
-  new public API. Name tests descriptively (e.g.
-  `run_with_callback_receives_progress`).
-- Python: at minimum, run `py_compile` as shown above.
+- Rust: `cargo test --locked` in both `native/gdrive-core/` and `native/gdrive-ui/`.
+  Add a test for every bug fix and new public API. Name tests descriptively
+  (e.g. `run_with_callback_receives_progress`).
+- Nautilus extension: `python3 -m unittest discover -s nautilus-extension -v`.
 
 ## Continuous Integration
 
@@ -200,9 +183,11 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every push and pull
 request:
 
 - Identity & secret guard: `tools/secret-scan.sh range` over the pushed commits.
-- Rust: `cargo fmt --check`, `cargo clippy --all-targets --all-features
-  --locked -- -D warnings`, `cargo test`, `cargo build --release`.
-- Python: syntax compilation of the UI package.
+- Rust (`gdrive-core` and `gdrive-ui`): `cargo fmt --check`,
+  `cargo clippy --all-targets --all-features --locked -- -D warnings`,
+  `cargo test --locked`, `cargo build --release --locked`.
+- Nautilus extension: syntax compilation and label unit tests.
+- Package: builds and verifies the `.deb` via `tools/check-deb.sh`.
 
 ## Reporting issues
 
@@ -215,10 +200,10 @@ When opening an issue, include:
 
 ## Pull request checklist
 
-- [ ] `cargo fmt --all -- --check` passes
-- [ ] `cargo clippy --all-targets --all-features --locked -- -D warnings` passes
-- [ ] `cargo test` passes
-- [ ] Python `py_compile` passes
+- [ ] `cargo fmt --all -- --check` passes (core + UI)
+- [ ] `cargo clippy --all-targets --all-features --locked -- -D warnings` passes (core + UI)
+- [ ] `cargo test --locked` passes (core + UI)
+- [ ] Nautilus extension tests pass
 - [ ] Public API is documented (`#![deny(missing_docs)]`)
 - [ ] New behavior is covered by tests
 - [ ] Documentation is in English
