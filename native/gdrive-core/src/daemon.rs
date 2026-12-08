@@ -63,11 +63,17 @@ pub struct SharedState {
 }
 
 impl SharedState {
-    /// Creates a shared state with the given config and `idle` status.
+    /// Creates a shared state with the given config and initial status
+    /// (`Paused` if `config.paused` is `true`, otherwise `Idle`).
     pub fn new(config: Config) -> Arc<Self> {
+        let initial_status = if config.paused {
+            SyncStatus::Paused
+        } else {
+            SyncStatus::Idle
+        };
         Arc::new(SharedState {
             config: Mutex::new(config),
-            status: Mutex::new(SyncStatus::Idle),
+            status: Mutex::new(initial_status),
             syncing: Arc::new(AtomicBool::new(false)),
             quit_requested: AtomicBool::new(false),
             progress: Mutex::new((0, 0)),
@@ -346,36 +352,37 @@ fn apply_config_field(cfg: &mut Config, key: &str, value: &str) -> bool {
             true
         }
         "language" => {
+            let c = cfg.language != value;
             cfg.language = value.to_string();
-            true
+            crate::i18n::set_language(value);
+            c
         }
-        "paused" => {
-            if let Ok(b) = value.parse::<bool>() {
-                let c = cfg.paused != b;
-                cfg.paused = b;
+        "notifications_enabled" => parse_bool_field(&mut cfg.notifications_enabled, value),
+        "proxy_enabled" => parse_bool_field(&mut cfg.proxy_enabled, value),
+        "remove_empty_dirs" => parse_bool_field(&mut cfg.remove_empty_dirs, value),
+        "logging_enabled" => parse_bool_field(&mut cfg.logging_enabled, value),
+        "log_rotate" => parse_bool_field(&mut cfg.log_rotate, value),
+        "log_max_size_mb" => {
+            if let Ok(n) = value.parse::<u64>() {
+                let c = cfg.log_max_size_mb != n;
+                cfg.log_max_size_mb = n;
                 c
             } else {
                 false
             }
         }
-        "skip_hidden" => {
-            if let Ok(b) = value.parse::<bool>() {
-                let c = cfg.skip_hidden != b;
-                cfg.skip_hidden = b;
+        "log_max_files" => {
+            if let Ok(n) = value.parse::<u32>() {
+                let c = cfg.log_max_files != n;
+                cfg.log_max_files = n;
                 c
             } else {
                 false
             }
         }
-        "store_metadata" => {
-            if let Ok(b) = value.parse::<bool>() {
-                let c = cfg.store_metadata != b;
-                cfg.store_metadata = b;
-                c
-            } else {
-                false
-            }
-        }
+        "paused" => parse_bool_field(&mut cfg.paused, value),
+        "skip_hidden" => parse_bool_field(&mut cfg.skip_hidden, value),
+        "store_metadata" => parse_bool_field(&mut cfg.store_metadata, value),
         "num_threads" => {
             if let Ok(n) = value.parse::<u32>() {
                 let c = cfg.num_threads != n;
@@ -389,6 +396,15 @@ fn apply_config_field(cfg: &mut Config, key: &str, value: &str) -> bool {
             if let Ok(pairs) = serde_json::from_str::<Vec<SyncPair>>(value) {
                 let c = cfg.sync_pairs != pairs;
                 cfg.sync_pairs = pairs;
+                c
+            } else {
+                false
+            }
+        }
+        "selected_folders" => {
+            if let Ok(folders) = serde_json::from_str::<Vec<String>>(value) {
+                let c = cfg.selected_folders != folders;
+                cfg.selected_folders = folders;
                 c
             } else {
                 false
@@ -534,6 +550,8 @@ async fn run_sync(
         let paused = state_clone.is_paused();
         let final_status = if paused {
             SyncStatus::Paused
+        } else if !ok {
+            SyncStatus::Error
         } else {
             SyncStatus::Idle
         };
@@ -821,14 +839,58 @@ fn start_watcher(
     Ok(rx)
 }
 
-/// Triggers a sync from the watcher, rebuilding the D-Bus emitter on the
-/// server's own connection.
-async fn trigger_sync_from_watcher(state: &Arc<SharedState>) {
+/// Triggers a synchronization using the daemon's own bus connection so D-Bus
+/// signals (`StatusChanged`, `Progress`, `SpeedChanged`, `SyncFinished`) are
+/// emitted from the `com.gdrive.Client` owner.
+pub async fn trigger_sync(state: &Arc<SharedState>) -> String {
     let conn = state.conn.lock().unwrap().clone();
     if let Some(conn) = conn {
         let path = daemon_object_path();
         if let Ok(emitter) = zbus::object_server::SignalEmitter::new(&conn, path) {
-            let _ = run_sync(state, &emitter).await;
+            return run_sync(state, &emitter).await;
         }
     }
+    "no_bus".to_string()
+}
+
+/// Sets the paused state and emits `StatusChanged` on the daemon's bus
+/// connection.
+pub async fn toggle_paused(state: &Arc<SharedState>, paused: bool) {
+    let conn = state.conn.lock().unwrap().clone();
+    if let Some(conn) = conn {
+        let path = daemon_object_path();
+        if let Ok(emitter) = zbus::object_server::SignalEmitter::new(&conn, path) {
+            set_paused(state, paused, &emitter).await;
+            return;
+        }
+    }
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.paused = paused;
+        let _ = save_config(&cfg);
+    }
+    set_status_nosignal(
+        state,
+        if paused {
+            SyncStatus::Paused
+        } else {
+            SyncStatus::Idle
+        },
+    );
+}
+
+fn parse_bool_field(target: &mut bool, value: &str) -> bool {
+    if let Ok(b) = value.parse::<bool>() {
+        let changed = *target != b;
+        *target = b;
+        changed
+    } else {
+        false
+    }
+}
+
+/// Triggers a sync from the watcher, rebuilding the D-Bus emitter on the
+/// server's own connection.
+async fn trigger_sync_from_watcher(state: &Arc<SharedState>) {
+    let _ = trigger_sync(state).await;
 }

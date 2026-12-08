@@ -4,8 +4,14 @@
 //! `rclone_is_authorized`, `rclone_lsd` and the stats parsing utilities from
 //! `gdrive/helpers.py` and the legacy `gdrive/sync.py` (removed in 1.1.0).
 
-use std::io::Read;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -126,6 +132,170 @@ pub fn is_error_line(line: &str) -> bool {
 pub fn rclone_sign_out() -> bool {
     let name = rclone_remote().trim_end_matches(':').to_string();
     run_ok(&["config", "delete", &name], 10).is_some()
+}
+
+/// Builds a graphical environment map so subprocesses (`xdg-open`,
+/// `notify-send`) work even when invoked from a user systemd unit.
+pub fn graphical_env() -> HashMap<String, String> {
+    let mut env: HashMap<String, String> = std::env::vars().collect();
+    if !env.contains_key("XDG_RUNTIME_DIR") {
+        let uid = std::fs::metadata("/proc/self").map_or(1000, |_| unsafe_free_uid());
+        env.insert("XDG_RUNTIME_DIR".into(), format!("/run/user/{uid}"));
+    }
+    env.entry("DISPLAY".into()).or_insert_with(|| ":0".into());
+    env.entry("WAYLAND_DISPLAY".into())
+        .or_insert_with(|| "wayland-0".into());
+    env.entry("XDG_DATA_DIRS".into()).or_insert_with(|| {
+        "/usr/share/ubuntu:/usr/share/gnome:/usr/local/share/:/usr/share/".into()
+    });
+    let current_path = env.get("PATH").cloned().unwrap_or_default();
+    let prefix = "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin";
+    if current_path.is_empty() {
+        env.insert("PATH".into(), prefix.into());
+    } else {
+        env.insert("PATH".into(), format!("{prefix}:{current_path}"));
+    }
+    env
+}
+
+/// Resolves the numeric UID from `/proc/self/status` without `unsafe` or libc.
+fn unsafe_free_uid() -> u32 {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return 1000;
+    };
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            if let Some(uid) = rest.split_whitespace().next().and_then(|s| s.parse().ok()) {
+                return uid;
+            }
+        }
+    }
+    1000
+}
+
+/// Opens a file path or URL in the active desktop session via `xdg-open`.
+pub fn open_with_xdg(target: &str) {
+    let _ = Command::new("xdg-open")
+        .arg(target)
+        .envs(graphical_env())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// Sends a desktop notification via `notify-send` (best-effort, non-blocking).
+pub fn notify_desktop(title: &str, body: &str) {
+    let _ = Command::new("notify-send")
+        .args(["-i", "google-drive", title, body])
+        .envs(graphical_env())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// Creates the `gdrive` remote if missing and completes browser OAuth via
+/// `rclone config reconnect`. Returns `true` when [`rclone_is_authorized`] is
+/// subsequently satisfied.
+pub fn rclone_sign_in() -> bool {
+    let remote = rclone_remote();
+    let name = remote.trim_end_matches(':');
+
+    if !rclone_remote_exists(Some(&remote)) {
+        let _ = Command::new("rclone")
+            .args([
+                "config",
+                "create",
+                name,
+                "drive",
+                "scope=drive",
+                "--non-interactive",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    let Ok(mut child) = Command::new("rclone")
+        .args(["config", "reconnect", &remote])
+        .envs(graphical_env())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return false;
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"y\nn\n");
+    }
+
+    let opened = Arc::new(AtomicBool::new(false));
+    let spawn_watcher = |pipe: Option<Box<dyn Read + Send>>, flag: Arc<AtomicBool>| {
+        std::thread::spawn(move || {
+            let Some(stream) = pipe else { return };
+            let reader = BufReader::new(stream);
+            for line in reader.lines().map_while(Result::ok) {
+                if flag.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if let Some(url) = extract_oauth_url(&line) {
+                    if !flag.swap(true, Ordering::SeqCst) {
+                        open_with_xdg(&url);
+                    }
+                }
+            }
+        })
+    };
+
+    let out_pipe = child
+        .stdout
+        .take()
+        .map(|s| Box::new(s) as Box<dyn Read + Send>);
+    let err_pipe = child
+        .stderr
+        .take()
+        .map(|s| Box::new(s) as Box<dyn Read + Send>);
+    let t_out = spawn_watcher(out_pipe, opened.clone());
+    let t_err = spawn_watcher(err_pipe, opened);
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if start.elapsed() > Duration::from_secs(180) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = t_out.join();
+                    let _ = t_err.join();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => {
+                let _ = t_out.join();
+                let _ = t_err.join();
+                return false;
+            }
+        }
+    }
+
+    let _ = t_out.join();
+    let _ = t_err.join();
+    rclone_is_authorized()
+}
+
+/// Extracts rclone's local OAuth callback URL from a line of output, if present.
+pub fn extract_oauth_url(line: &str) -> Option<String> {
+    let idx = line.find("http://127.0.0.1:53682/auth?state=")?;
+    let tail = &line[idx..];
+    let url: String = tail.chars().take_while(|c| !c.is_whitespace()).collect();
+    if url.is_empty() {
+        None
+    } else {
+        Some(url)
+    }
 }
 
 /// Runs rclone and returns stdout only if the exit code is 0.

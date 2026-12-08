@@ -15,6 +15,7 @@ use gdrive_core::daemon::{
 };
 use gdrive_core::i18n;
 use gdrive_core::logging::{log_write, Level};
+use gdrive_core::tray::spawn_tray;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -23,6 +24,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let args: Vec<String> = std::env::args().collect();
     let once = args.iter().any(|a| a == "--once");
+    let no_tray = args.iter().any(|a| a == "--no-tray")
+        || matches!(std::env::var("GDRIVE_NO_TRAY").as_deref(), Ok("1" | "true"));
 
     let state = SharedState::new(config);
 
@@ -93,6 +96,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Real-time change detection (no-op if watch_changes == false).
     spawn_change_watcher(state.clone());
 
+    // Integrated system tray (StatusNotifierItem via D-Bus).
+    let tray_handle = if no_tray {
+        None
+    } else {
+        spawn_tray(state.clone()).await
+    };
+
     // Main loop: wait for SIGINT/SIGTERM or the quit command via D-Bus.
     loop {
         if state
@@ -115,6 +125,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             _ = tokio::time::sleep(Duration::from_millis(200)) => {}
         }
+    }
+
+    if let Some(handle) = tray_handle {
+        handle.shutdown().await;
     }
 
     Ok(())

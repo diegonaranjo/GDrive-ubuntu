@@ -24,6 +24,7 @@ pub mod i18n;
 pub mod logging;
 pub mod rclone;
 pub mod sync;
+pub mod tray;
 pub mod watcher;
 
 pub use config::{config_file, config_home, load_config, save_config, Config};

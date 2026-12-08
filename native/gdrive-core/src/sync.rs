@@ -308,7 +308,11 @@ impl SyncEngine {
             &self.config,
             Level::Info,
             "Sync",
-            &format!("{} ({})", crate::i18n::t("sync_manager.starting"), pair.remote),
+            &format!(
+                "{} ({})",
+                crate::i18n::t("sync_manager.starting"),
+                pair.remote
+            ),
             true,
         );
 
@@ -369,6 +373,9 @@ impl SyncEngine {
                 tail.pop_front();
             }
             tail.push_back(l.to_string());
+            if crate::rclone::is_error_line(l) {
+                log_write(&self.config, Level::Error, "Sync", l, false);
+            }
             if let Some((tr, to)) = parse_stats(l) {
                 transferred = tr;
                 total = to;
@@ -631,7 +638,10 @@ impl SyncEngine {
 
     /// Path of the bisync lock file for `(remote, local_dir)`.
     pub fn lock_path_for(&self, remote: &str, local_dir: &Path) -> PathBuf {
-        bisync_cache_dir().join(format!("{}.lck", Self::bisync_prefix_for(remote, local_dir)))
+        bisync_cache_dir().join(format!(
+            "{}.lck",
+            Self::bisync_prefix_for(remote, local_dir)
+        ))
     }
 }
 

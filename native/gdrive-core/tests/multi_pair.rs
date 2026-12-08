@@ -1,13 +1,18 @@
 use std::path::Path;
 
 use gdrive_core::config::{Config, SyncPair};
-use gdrive_core::rclone::{is_error_line, is_file_action_line, parse_lsd_output};
+use gdrive_core::rclone::{
+    extract_oauth_url, is_error_line, is_file_action_line, parse_lsd_output,
+};
 use gdrive_core::sync::{normalize_remote_path, sibling_excludes, SyncEngine};
 
 #[test]
 fn normalize_remote_path_handles_bare_and_prefixed_subpaths() {
     assert_eq!(normalize_remote_path("gdrive:", "Photos"), "gdrive:Photos");
-    assert_eq!(normalize_remote_path("gdrive:", "/Photos/"), "gdrive:Photos");
+    assert_eq!(
+        normalize_remote_path("gdrive:", "/Photos/"),
+        "gdrive:Photos"
+    );
     assert_eq!(
         normalize_remote_path("gdrive:", "gdrive:Music"),
         "gdrive:Music"
@@ -107,12 +112,18 @@ fn build_cmd_adds_upload_limit_and_sibling_excludes_to_primary_only() {
 
     let (primary_cmd, _) = engine.build_cmd_for_pair(&pairs[0], &all_remotes);
     assert!(primary_cmd.contains(&"--drive-stop-on-upload-limit".to_string()));
-    assert!(primary_cmd.windows(2).any(|w| w == ["--exclude", "/Photos/**"]));
-    assert!(primary_cmd.windows(2).any(|w| w == ["--include", "Docs/**"]));
+    assert!(primary_cmd
+        .windows(2)
+        .any(|w| w == ["--exclude", "/Photos/**"]));
+    assert!(primary_cmd
+        .windows(2)
+        .any(|w| w == ["--include", "Docs/**"]));
 
     let (extra_cmd, _) = engine.build_cmd_for_pair(&pairs[1], &all_remotes);
     assert!(extra_cmd.contains(&"--drive-stop-on-upload-limit".to_string()));
-    assert!(!extra_cmd.windows(2).any(|w| w == ["--exclude", "/Photos/**"]));
+    assert!(!extra_cmd
+        .windows(2)
+        .any(|w| w == ["--exclude", "/Photos/**"]));
     assert!(!extra_cmd.windows(2).any(|w| w == ["--include", "Docs/**"]));
 }
 
@@ -155,4 +166,15 @@ fn rclone_line_classifiers_detect_file_actions_and_errors() {
     assert!(is_error_line(
         "2026/12/08 11:45:23 ERROR : photo.jpg: Failed to copy"
     ));
+}
+
+#[test]
+fn extract_oauth_url_finds_local_rclone_callback() {
+    let line =
+        "2026/12/08 12:00:00 NOTICE: Please go to http://127.0.0.1:53682/auth?state=abc123xyz";
+    assert_eq!(
+        extract_oauth_url(line).as_deref(),
+        Some("http://127.0.0.1:53682/auth?state=abc123xyz")
+    );
+    assert_eq!(extract_oauth_url("unrelated log line"), None);
 }
