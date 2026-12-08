@@ -59,6 +59,7 @@ fn main() -> ExitCode {
     app.connect_startup({
         let win_slot = win_slot.clone();
         move |application| {
+            gtk4::Window::set_default_icon_name("google-drive");
             load_theme();
             ensure_daemon();
             register_actions(application, &win_slot);
@@ -196,5 +197,36 @@ fn load_theme() {
             &css,
             gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+        let icon_theme = gtk4::IconTheme::for_display(&display);
+        for dir in icon_search_dirs() {
+            if dir.is_dir() {
+                icon_theme.add_search_path(&dir);
+            }
+        }
     }
+}
+
+fn icon_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.join("icons"));
+            dirs.push(dir.join("../../../icons"));
+        }
+    }
+    dirs.push(PathBuf::from("icons"));
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+        let p = PathBuf::from(data_home);
+        if !p.as_os_str().is_empty() {
+            dirs.push(p.join("gdrive/icons"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home);
+        if !p.as_os_str().is_empty() {
+            dirs.push(p.join(".local/share/gdrive/icons"));
+        }
+    }
+    dirs.push(PathBuf::from("/usr/share/gdrive/icons"));
+    dirs
 }

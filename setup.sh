@@ -43,6 +43,11 @@ if [ -d "$PROJECT_DIR/icons/lucide" ]; then
     find "$PROJECT_DIR/icons/lucide" -name '*.svg' -exec cp -f {} "$ICONS_DIR/actions/" \; 2>/dev/null || true
 fi
 gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+
+# Stage a flat icon directory for tray IconThemePath resolution
+GDRIVE_ICONS_DIR="$HOME/.local/share/gdrive/icons"
+mkdir -p "$GDRIVE_ICONS_DIR"
+cp -f "$PROJECT_DIR"/icons/*.svg "$GDRIVE_ICONS_DIR/" 2>/dev/null || true
 log "Icons installed"
 
 # ── 2b. Native Rust binaries (daemon + UI) ──────────────────────────────────
@@ -155,6 +160,7 @@ Icon=google-drive
 Terminal=false
 Categories=Utility;FileTools;Network;
 StartupNotify=true
+StartupWMClass=com.gdrive.ClientUI
 Keywords=Google;Drive;Cloud;Sync;
 EOF
 update-desktop-database "$APPS_DIR" 2>/dev/null || true

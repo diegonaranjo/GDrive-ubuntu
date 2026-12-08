@@ -11,4 +11,5 @@ Icon=google-drive
 Terminal=false
 Categories=Utility;FileTools;Network;
 StartupNotify=true
+StartupWMClass=com.gdrive.ClientUI
 Keywords=Google;Drive;Cloud;Sync;

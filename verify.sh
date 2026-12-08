@@ -71,7 +71,8 @@ if [ "$user_install" -eq 1 ]; then
     check "  ~/.local/bin/gdrive-daemon" "test -x $HOME/.local/bin/gdrive-daemon"
     check "  ~/.local/bin/gdrive-ui" "test -x $HOME/.local/bin/gdrive-ui"
     check "  Nautilus extension" "test -f $HOME/.local/share/nautilus-python/extensions/goa_drive.py"
-    check "  icons" "test -f $HOME/.local/share/icons/hicolor/scalable/places/google-drive.svg"
+    check "  icons (hicolor)" "test -f $HOME/.local/share/icons/hicolor/scalable/places/google-drive.svg"
+    check "  icons (tray bundle)" "test -f $HOME/.local/share/gdrive/icons/google-drive.svg"
 fi
 
 if [ "$packaged" -eq 0 ] && [ "$user_install" -eq 0 ]; then

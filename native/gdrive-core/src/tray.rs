@@ -165,6 +165,10 @@ impl ksni::Tray for GdriveTray {
         self.active_icon_name()
     }
 
+    fn attention_icon_name(&self) -> String {
+        self.active_icon_name()
+    }
+
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
             icon_name: self.active_icon_name(),
@@ -534,10 +538,30 @@ fn launch_settings_ui() {
     }
 }
 
-/// Resolves the `icons/` directory when running from a source tree or packaged
-/// `/usr/share/gdrive/icons`, returning an empty string when only standard
-/// hicolor icon themes should be searched.
+/// Resolves the flat `icons/` directory from the source tree, packaged
+/// `/usr/share/gdrive/icons`, or per-user XDG data directory, returning an empty
+/// string only when no local bundle is found.
 pub fn resolve_icon_theme_path(exe: Option<&Path>, cwd: &Path) -> String {
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_icon_theme_path_with_env(
+        exe,
+        cwd,
+        xdg_data_home.as_deref(),
+        home.as_deref(),
+        &[Path::new("/usr/share/gdrive/icons")],
+    )
+}
+
+/// Resolves the flat `icons/` directory using explicit environment paths for
+/// deterministic testing.
+pub fn resolve_icon_theme_path_with_env(
+    exe: Option<&Path>,
+    cwd: &Path,
+    xdg_data_home: Option<&Path>,
+    home: Option<&Path>,
+    system_dirs: &[&Path],
+) -> String {
     let mut candidates = Vec::new();
     if let Some(exe_path) = exe {
         if let Some(dir) = exe_path.parent() {
@@ -547,7 +571,15 @@ pub fn resolve_icon_theme_path(exe: Option<&Path>, cwd: &Path) -> String {
         }
     }
     candidates.push(cwd.join("icons"));
-    candidates.push(PathBuf::from("/usr/share/gdrive/icons"));
+    if let Some(data_home) = xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(data_home.join("gdrive/icons"));
+    }
+    if let Some(home_dir) = home.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(home_dir.join(".local/share/gdrive/icons"));
+    }
+    for dir in system_dirs {
+        candidates.push(dir.to_path_buf());
+    }
 
     for cand in candidates {
         if cand.join("gdrive-status-symbolic.svg").exists() {
@@ -602,12 +634,18 @@ mod tests {
         let mut tray = GdriveTray::from_state(&state, tx);
 
         assert_eq!(tray.active_icon_name(), "google-drive");
+        assert_eq!(ksni::Tray::icon_name(&tray), "google-drive");
 
         tray.sync_status = SyncStatus::Paused;
         assert_eq!(tray.active_icon_name(), "gdrive-paused-symbolic");
 
         tray.sync_status = SyncStatus::Error;
         assert_eq!(tray.active_icon_name(), "gdrive-error-symbolic");
+        assert_eq!(ksni::Tray::status(&tray), Status::NeedsAttention);
+        assert_eq!(
+            ksni::Tray::attention_icon_name(&tray),
+            "gdrive-error-symbolic"
+        );
 
         tray.sync_status = SyncStatus::Syncing;
         tray.frame = 5;
@@ -652,15 +690,54 @@ mod tests {
     }
 
     #[test]
-    fn resolve_icon_theme_path_finds_repo_icons_or_empty() {
+    fn resolve_icon_theme_path_finds_repo_xdg_and_home_icons() {
         let tmp = tempfile::TempDir::new().unwrap();
-        assert_eq!(resolve_icon_theme_path(None, tmp.path()), "");
+        assert_eq!(
+            resolve_icon_theme_path_with_env(None, tmp.path(), None, None, &[]),
+            ""
+        );
 
-        let icons = tmp.path().join("icons");
-        std::fs::create_dir_all(&icons).unwrap();
-        std::fs::write(icons.join("gdrive-status-symbolic.svg"), "<svg/>").unwrap();
-        let resolved = resolve_icon_theme_path(None, tmp.path());
-        assert!(resolved.ends_with("icons"), "got {resolved}");
+        let home_dir = tmp.path().join("home");
+        let user_icons = home_dir.join(".local/share/gdrive/icons");
+        std::fs::create_dir_all(&user_icons).unwrap();
+        std::fs::write(user_icons.join("gdrive-status-symbolic.svg"), "<svg/>").unwrap();
+        let from_home =
+            resolve_icon_theme_path_with_env(None, tmp.path(), None, Some(&home_dir), &[]);
+        assert_eq!(
+            PathBuf::from(&from_home),
+            std::fs::canonicalize(&user_icons).unwrap()
+        );
+
+        let xdg_dir = tmp.path().join("xdg");
+        let xdg_icons = xdg_dir.join("gdrive/icons");
+        std::fs::create_dir_all(&xdg_icons).unwrap();
+        std::fs::write(xdg_icons.join("gdrive-status-symbolic.svg"), "<svg/>").unwrap();
+        let from_xdg = resolve_icon_theme_path_with_env(
+            None,
+            tmp.path(),
+            Some(&xdg_dir),
+            Some(&home_dir),
+            &[],
+        );
+        assert_eq!(
+            PathBuf::from(&from_xdg),
+            std::fs::canonicalize(&xdg_icons).unwrap()
+        );
+
+        let repo_icons = tmp.path().join("icons");
+        std::fs::create_dir_all(&repo_icons).unwrap();
+        std::fs::write(repo_icons.join("gdrive-status-symbolic.svg"), "<svg/>").unwrap();
+        let from_repo = resolve_icon_theme_path_with_env(
+            None,
+            tmp.path(),
+            Some(&xdg_dir),
+            Some(&home_dir),
+            &[],
+        );
+        assert_eq!(
+            PathBuf::from(&from_repo),
+            std::fs::canonicalize(&repo_icons).unwrap()
+        );
     }
 
     #[test]
