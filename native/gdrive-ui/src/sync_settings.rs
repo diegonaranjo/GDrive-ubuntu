@@ -316,23 +316,6 @@ impl SyncSettingsPage {
                 on_toast(t(lang, "sync.config_saved"));
             });
         }
-        let ts_sw = adw::SwitchRow::builder()
-            .title(t(lang, "sync.store_metadata"))
-            .active(get_bool(&config.borrow(), "store_metadata"))
-            .build();
-        g5.add(&ts_sw);
-        {
-            let page_config = config.clone();
-            let page_client = client.clone();
-            let on_toast = on_toast.clone();
-            ts_sw.connect_active_notify(move |row| {
-                let active = row.is_active();
-                set_bool(&mut page_config.borrow_mut(), "store_metadata", active);
-                save_config(&page_config.borrow());
-                push_kv(&page_client, "store_metadata", &active.to_string());
-                on_toast(t(lang, "sync.config_saved"));
-            });
-        }
         let threads_row = adw::ActionRow::builder()
             .title(t(lang, "sync.transfer_threads"))
             .build();

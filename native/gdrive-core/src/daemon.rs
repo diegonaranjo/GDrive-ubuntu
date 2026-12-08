@@ -382,7 +382,6 @@ fn apply_config_field(cfg: &mut Config, key: &str, value: &str) -> bool {
         }
         "paused" => parse_bool_field(&mut cfg.paused, value),
         "skip_hidden" => parse_bool_field(&mut cfg.skip_hidden, value),
-        "store_metadata" => parse_bool_field(&mut cfg.store_metadata, value),
         "num_threads" => {
             if let Ok(n) = value.parse::<u32>() {
                 let c = cfg.num_threads != n;

@@ -201,7 +201,6 @@ pub fn defaults() -> HashMap<String, Value> {
     set_string(&mut m, "conflict_action", "newer");
     set_bool(&mut m, "remove_empty_dirs", false);
     set_bool(&mut m, "skip_hidden", true);
-    set_bool(&mut m, "store_metadata", true);
     set_u64(&mut m, "num_threads", 8);
     set_string(&mut m, "language", "es");
     set_u64(&mut m, "window_width", 1000);

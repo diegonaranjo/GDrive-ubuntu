@@ -1090,3 +1090,111 @@ fn test_rclone_wrappers_report_failure() {
     drop(tmp);
     restore();
 }
+
+/// rclone refuses to run a pair after a critical error until `--resync` is
+/// passed. The engine has to recognise that request in stderr; without it the
+/// pair fails forever (observed from 2026-11-06 to 2026-12-08).
+#[test]
+fn test_needs_resync_detects_the_abort_marker() {
+    use gdrive_core::rclone::needs_resync;
+
+    // The two lines rclone prints, wrapped in ANSI colour and a log prefix.
+    assert!(needs_resync(
+        "2026/12/08 16:28:39 ERROR : \u{1b}[31mBisync aborted. Must run --resync to recover.\u{1b}[0m"
+    ));
+    assert!(needs_resync(
+        "2026/12/08 16:28:39 ERROR : Bisync critical error: googleapi: Error 403"
+    ));
+    // Ordinary errors must not trigger a destructive resync.
+    assert!(!needs_resync("ERROR : Failed to copy: rateLimitExceeded"));
+    assert!(!needs_resync("NOTICE: Sincronización completada"));
+}
+
+/// End-to-end regression for the self-healing path. With a seeded baseline
+/// (both listings present) the first-run gate does NOT add `--resync`, so when
+/// rclone aborts asking for a resync the pair used to fail forever — the exact
+/// state observed from 2026-11-06 to 2026-12-08 in `activity.log`. The engine
+/// must retry that pair exactly once with `--resync --resync-mode newer` and
+/// report the retry's outcome. The fake rclone answers the first call with the
+/// real abort lines and the second with success.
+#[test]
+fn test_run_pair_retries_once_with_forced_resync() {
+    let _g = config_guard();
+    let tmp = tempfile::TempDir::new().unwrap();
+    let restore = isolate_env(tmp.path());
+
+    let eng = SyncEngine::new(Config {
+        sync_dir: tmp.path().join("GoogleDrive").to_string_lossy().to_string(),
+        ..Config::default()
+    });
+    let prefix = eng.bisync_prefix();
+    write_bisync_list(tmp.path(), &prefix, "path1", 2);
+    write_bisync_list(tmp.path(), &prefix, "path2", 2);
+
+    let bin_dir = tempfile::TempDir::new().unwrap();
+    let calls = bin_dir.path().join("calls.txt");
+    let marker = bin_dir.path().join("failed_once");
+    let bin = bin_dir.path().join("rclone");
+    std::fs::write(
+        &bin,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{calls}'\n\
+             if [ ! -f '{marker}' ]; then\n\
+               : > '{marker}'\n\
+               echo '2026/12/08 16:28:39 ERROR : Bisync critical error: googleapi: Error 403' >&2\n\
+               echo '2026/12/08 16:28:39 ERROR : Bisync aborted. Must run --resync to recover.' >&2\n\
+               exit 1\n\
+             fi\n\
+             echo '2026/12/08 17:37:13 NOTICE: Sync completed' >&2\n\
+             exit 0\n",
+            calls = calls.display(),
+            marker = marker.display(),
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let prev_path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::set_var(
+        "PATH",
+        format!(
+            "{}:{}",
+            bin_dir.path().display(),
+            prev_path.to_string_lossy()
+        ),
+    );
+
+    let outcome = eng
+        .run_with_callback(|_, _, _, _| {})
+        .expect("the engine must not turn the abort into an error");
+    std::env::set_var("PATH", &prev_path);
+    restore();
+
+    assert!(
+        outcome.ok,
+        "the retried run must succeed: {}",
+        outcome.message
+    );
+    let calls = std::fs::read_to_string(&calls).unwrap();
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(lines.len(), 2, "exactly one retry, never a loop: {calls}");
+    let first: Vec<&str> = lines[0].split_whitespace().collect();
+    let second: Vec<&str> = lines[1].split_whitespace().collect();
+    assert!(
+        !first.contains(&"--resync"),
+        "the first attempt must not resync a seeded pair: {first:?}"
+    );
+    let i = second
+        .iter()
+        .position(|a| *a == "--resync")
+        .expect("the retry must force a resync");
+    assert_eq!(second[i + 1], "--resync-mode");
+    assert_eq!(
+        second[i + 2],
+        "newer",
+        "path1 would overwrite local changes"
+    );
+}

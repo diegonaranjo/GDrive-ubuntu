@@ -34,6 +34,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - D-Bus progress/speed/finish signals in `gdrive-daemon` now emit from the
   bus owner connection instead of a fresh secondary connection, and
   `rclone_lsd` preserves spaces in remote folder names.
+- Synchronization aborted with `403 propertyLengthLimitExceeded` (and then
+  demanded `--resync` forever) because `--metadata` sent the
+  `user.Zone.Identifier` xattr as a 241-byte `zone.identifier` property, over
+  Drive's 124-byte limit. `--metadata` is no longer passed — rclone's metadata
+  filters do not drop that key — and the now-inert `store_metadata` setting,
+  toggle and D-Bus field were removed.
+- A broken bisync baseline now self-heals: on `Bisync aborted. Must run
+  --resync to recover.` the engine retries the pair exactly once with
+  `--resync --resync-mode newer`, instead of failing every run until a manual
+  resync.
 
 ## [Unreleased]
 

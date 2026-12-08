@@ -102,6 +102,10 @@ fn builtin(lang: &str) -> HashMap<&'static str, &'static str> {
             ("status.paused", "Pausado"),
             ("status.error", "Error"),
             ("sync_manager.starting", "Iniciando sincronización"),
+            (
+                "sync_manager.recovering",
+                "Recuperando la línea base (--resync)",
+            ),
             ("sync_manager.completed", "Sincronización completada"),
             ("sync_manager.failed", "Error en sincronización"),
             ("sync_manager.paused", "Pausado"),
@@ -181,6 +185,10 @@ fn builtin(lang: &str) -> HashMap<&'static str, &'static str> {
             ("status.paused", "Paused"),
             ("status.error", "Error"),
             ("sync_manager.starting", "Starting sync"),
+            (
+                "sync_manager.recovering",
+                "Recovering the baseline (--resync)",
+            ),
             ("sync_manager.completed", "Sync completed"),
             ("sync_manager.failed", "Sync error"),
             ("sync_manager.paused", "Paused"),

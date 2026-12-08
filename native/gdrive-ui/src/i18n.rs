@@ -135,10 +135,6 @@ static ES: std::sync::LazyLock<HashMap<&'static str, &'static str>> =
             ("sync.placeholder_bw", "Ej: 1M"),
             ("sync.advanced", "Avanzado"),
             ("sync.skip_hidden", "Omitir ocultos"),
-            (
-                "sync.store_metadata",
-                "Guardar metadatos (rclone --metadata)",
-            ),
             ("sync.transfer_threads", "Hilos de transferencia"),
             ("sync.shortcuts", "Accesos"),
             ("sync.open_local", "Abrir carpeta local"),
@@ -344,7 +340,6 @@ static EN: std::sync::LazyLock<HashMap<&'static str, &'static str>> =
             ("sync.placeholder_bw", "e.g. 1M"),
             ("sync.advanced", "Advanced"),
             ("sync.skip_hidden", "Skip hidden files"),
-            ("sync.store_metadata", "Store metadata (rclone --metadata)"),
             ("sync.transfer_threads", "Transfer threads"),
             ("sync.shortcuts", "Shortcuts"),
             ("sync.open_local", "Open local folder"),

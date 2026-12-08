@@ -94,8 +94,6 @@ pub struct Config {
     pub remove_empty_dirs: bool,
     /// `true` if hidden files are excluded (`.git`, `.*`).
     pub skip_hidden: bool,
-    /// `true` passes `--metadata` (stores metadata; not the modification date).
-    pub store_metadata: bool,
     /// Number of concurrent transfers (rclone threads).
     pub num_threads: u32,
     /// Interface language (`es`, `en`).
@@ -149,7 +147,6 @@ impl Default for Config {
             conflict_action: "newer".into(),
             remove_empty_dirs: false,
             skip_hidden: true,
-            store_metadata: true,
             num_threads: 8,
             language: "es".into(),
             window_width: 1000,
@@ -193,7 +190,6 @@ impl Config {
             "log_rotate" => Some(self.log_rotate),
             "remove_empty_dirs" => Some(self.remove_empty_dirs),
             "skip_hidden" => Some(self.skip_hidden),
-            "store_metadata" => Some(self.store_metadata),
             "last_sync_ok" => Some(self.last_sync_ok),
             _ => None,
         }

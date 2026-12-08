@@ -129,6 +129,23 @@ impl SyncEngine {
         pair: &ResolvedPair,
         all_remotes: &[String],
     ) -> (Vec<String>, PathBuf) {
+        self.build_cmd_for_pair_resync(pair, all_remotes, false)
+    }
+
+    /// [`build_cmd_for_pair`](Self::build_cmd_for_pair) with an explicit
+    /// resync override.
+    ///
+    /// `force_resync` exists because bisync's baseline can break after a
+    /// critical error (Drive's 124-byte property limit, an abuse-flagged file,
+    /// a killed run). In that state bisync refuses to run until `--resync`, and
+    /// since listings *do* exist, the normal `has_list_files_for` gate would
+    /// never add it: the pair failed forever (observed from 06/11 to 08/12).
+    fn build_cmd_for_pair_resync(
+        &self,
+        pair: &ResolvedPair,
+        all_remotes: &[String],
+        force_resync: bool,
+    ) -> (Vec<String>, PathBuf) {
         let sync_dir = pair.local_dir.clone();
         let mut cmd: Vec<String> = vec!["rclone".into(), "bisync".into()];
 
@@ -140,7 +157,7 @@ impl SyncEngine {
         // remote, so an implicit resync replaces the local files with the ones
         // from Drive even when the local ones are newer. `newer` lets the most
         // recently modified copy win, which is what the user expects.
-        if !self.has_list_files_for(&pair.remote, &sync_dir) {
+        if force_resync || !self.has_list_files_for(&pair.remote, &sync_dir) {
             cmd.push("--resync".into());
             cmd.push("--resync-mode".into());
             cmd.push("newer".into());
@@ -215,9 +232,6 @@ impl SyncEngine {
         if self.config.proxy_enabled && !self.config.proxy_url.is_empty() {
             cmd.push("--proxy".into());
             cmd.push(self.config.proxy_url.clone());
-        }
-        if self.config.store_metadata {
-            cmd.push("--metadata".into());
         }
         if self.config.remove_empty_dirs {
             cmd.push("--remove-empty-dirs".into());
@@ -294,13 +308,52 @@ impl SyncEngine {
         })
     }
 
-    /// Runs `rclone bisync` for a single resolved pair.
+    /// Runs `rclone bisync` for a single resolved pair, recovering the
+    /// baseline once if bisync reports that it needs a `--resync`.
     fn run_pair<F>(
         &self,
         pair: &ResolvedPair,
         all_remotes: &[String],
         on_line: &mut F,
     ) -> Result<SyncOutcome>
+    where
+        F: FnMut(&str, u64, u64, Option<&str>),
+    {
+        let (outcome, needs_resync) = self.run_pair_once(pair, all_remotes, false, on_line)?;
+        if outcome.ok || !needs_resync {
+            return Ok(outcome);
+        }
+
+        log_write(
+            &self.config,
+            Level::Info,
+            "Sync",
+            &format!(
+                "{} ({})",
+                crate::i18n::t("sync_manager.recovering"),
+                pair.remote
+            ),
+            true,
+        );
+
+        // Exactly one retry: `--resync` rebuilds the baseline, so a second
+        // failure is a real error (quota, permissions) and retrying again would
+        // only hide it.
+        let (retry, _) = self.run_pair_once(pair, all_remotes, true, on_line)?;
+        Ok(retry)
+    }
+
+    /// Runs `rclone bisync` once for a single pair.
+    ///
+    /// Returns the outcome and whether rclone asked for a `--resync`, so the
+    /// caller can rebuild the baseline exactly once.
+    fn run_pair_once<F>(
+        &self,
+        pair: &ResolvedPair,
+        all_remotes: &[String],
+        force_resync: bool,
+        on_line: &mut F,
+    ) -> Result<(SyncOutcome, bool)>
     where
         F: FnMut(&str, u64, u64, Option<&str>),
     {
@@ -316,7 +369,7 @@ impl SyncEngine {
             true,
         );
 
-        let (cmd, sync_dir) = self.build_cmd_for_pair(pair, all_remotes);
+        let (cmd, sync_dir) = self.build_cmd_for_pair_resync(pair, all_remotes, force_resync);
         std::fs::create_dir_all(&sync_dir)?;
 
         log_write(
@@ -354,6 +407,7 @@ impl SyncEngine {
         let mut total = 0u64;
         let mut last_stats: Option<String> = None;
         let mut tail: VecDeque<String> = VecDeque::with_capacity(16);
+        let mut needs_resync = false;
 
         let mut last_beat = Instant::now();
         for line in reader.lines() {
@@ -373,6 +427,9 @@ impl SyncEngine {
                 tail.pop_front();
             }
             tail.push_back(l.to_string());
+            if crate::rclone::needs_resync(l) {
+                needs_resync = true;
+            }
             if crate::rclone::is_error_line(l) {
                 log_write(&self.config, Level::Error, "Sync", l, false);
             }
@@ -431,12 +488,15 @@ impl SyncEngine {
             false,
         );
 
-        Ok(SyncOutcome {
-            ok,
-            message,
-            transferred,
-            total,
-        })
+        Ok((
+            SyncOutcome {
+                ok,
+                message,
+                transferred,
+                total,
+            },
+            needs_resync,
+        ))
     }
 
     /// Resolved sync folder (default `$HOME/GoogleDrive`).
@@ -801,5 +861,46 @@ pub fn interval_seconds(iv: &str) -> Option<u64> {
         "30min" => Some(1800),
         "1hr" => Some(3600),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ResolvedPair, SyncEngine};
+    use crate::config::Config;
+
+    /// Drive rejects any property whose key+value exceeds 124 bytes, and
+    /// rclone's metadata filters do not drop xattr-derived ones: a PDF with
+    /// `user.Zone.Identifier` (223 bytes) is sent as `zone.identifier`
+    /// (241 bytes) even with `--metadata-exclude`, and the request aborts the
+    /// whole bisync run with `403 propertyLengthLimitExceeded`.
+    #[test]
+    fn build_cmd_never_passes_metadata() {
+        let cfg = Config {
+            sync_dir: "/tmp/gdrive-test".into(),
+            ..Config::default()
+        };
+        let (cmd, _) = SyncEngine::new(cfg).build_cmd();
+        assert!(!cmd.iter().any(|a| a == "--metadata"), "{cmd:?}");
+    }
+
+    /// A broken baseline exists *with* listings present, so the normal
+    /// `has_list_files_for` gate never recovers it. The forced path must emit
+    /// the same safe resync the first run uses (`newer`, never `path1`).
+    #[test]
+    fn forced_resync_emits_resync_newer() {
+        let eng = SyncEngine::new(Config::default());
+        let pair = ResolvedPair {
+            remote: "gdrive:".into(),
+            local_dir: std::path::PathBuf::from("/tmp/gdrive-test"),
+            is_primary: true,
+        };
+        let (cmd, _) = eng.build_cmd_for_pair_resync(&pair, &["gdrive:".into()], true);
+        let i = cmd
+            .iter()
+            .position(|a| a == "--resync")
+            .expect("--resync must be present");
+        assert_eq!(cmd[i + 1], "--resync-mode");
+        assert_eq!(cmd[i + 2], "newer");
     }
 }

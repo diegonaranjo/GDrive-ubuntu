@@ -128,6 +128,18 @@ pub fn is_error_line(line: &str) -> bool {
     line.contains("ERROR :") || line.contains("ERROR:")
 }
 
+/// Detects rclone's request to rebuild the bisync baseline.
+///
+/// After a critical error bisync prints `Bisync critical error: …` and then
+/// `Bisync aborted. Must run --resync to recover.`, and it refuses to run the
+/// pair again until `--resync` is passed. The check is case-insensitive on the
+/// stable part of the message so ANSI colour codes and version changes in the
+/// surrounding text do not hide it.
+pub fn needs_resync(line: &str) -> bool {
+    let l = line.to_lowercase();
+    l.contains("must run --resync") || l.contains("bisync critical error")
+}
+
 /// Signs out: deletes the remote from the config (`rclone config delete`).
 pub fn rclone_sign_out() -> bool {
     let name = rclone_remote().trim_end_matches(':').to_string();
