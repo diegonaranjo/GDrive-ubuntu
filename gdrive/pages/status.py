@@ -8,6 +8,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gtk
 
 from ..config import save_config
+from ..helpers import format_size
 from ..i18n import t
 
 
@@ -131,10 +132,28 @@ class StatusPage(Gtk.Box):
             self._progress.set_visible(True)
             frac = min(transferred / total, 1.0)
             self._progress.set_fraction(frac)
-            self._progress.set_text(f"{transferred}/{total}")
+            self._progress.set_text(
+                f"{format_size(transferred)} / {format_size(total)}"
+            )
             self._progress.set_show_text(True)
         else:
             self._progress.set_visible(False)
+
+    def on_stats(self, data):
+        last = data.get("last_sync")
+        if last:
+            self._last.set_subtitle(last)
+            self._config["last_sync"] = last
+        files = data.get("files_synced")
+        if files is not None:
+            self._files_row.set_subtitle(str(files))
+        errors = data.get("errors")
+        if errors is not None:
+            self._errors_row.set_subtitle(str(errors))
+        if data.get("status") == "syncing":
+            speed = data.get("speed")
+            if speed:
+                self._speed_row.set_subtitle(speed)
 
     def on_finished(self, ok, msg):
         now = time.strftime("%d/%m/%Y %H:%M")

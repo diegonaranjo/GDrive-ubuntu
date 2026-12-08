@@ -22,16 +22,18 @@
 #![allow(missing_docs)]
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chrono::Local;
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::interface;
 use zbus::zvariant::OwnedValue;
 
 use crate::config::{load_config_or_default, save_config, Config, SyncPair};
 use crate::constants::{APP_ID, APP_VERSION};
-use crate::logging::{log_write, Level};
+use crate::logging::{format_size, log_write, Level};
+use crate::rclone::{is_error_line, is_file_action_line};
 use crate::sync::{interval_seconds, SyncEngine, SyncStatus};
 use crate::watcher::DirWatcher;
 
@@ -51,6 +53,13 @@ pub struct SharedState {
     pub progress: Mutex<(u64, u64)>,
     /// Current (formatted) speed of the in-flight sync.
     pub speed: Mutex<String>,
+    /// Count of files transferred/mutated in the current or last sync.
+    pub files_synced: AtomicU64,
+    /// Count of errors observed in the current or last sync.
+    pub errors: AtomicU64,
+    /// Active D-Bus server connection owning `com.gdrive.Client` so background
+    /// tasks emit signals from the actual bus name owner.
+    pub conn: Mutex<Option<zbus::Connection>>,
 }
 
 impl SharedState {
@@ -63,6 +72,9 @@ impl SharedState {
             quit_requested: AtomicBool::new(false),
             progress: Mutex::new((0, 0)),
             speed: Mutex::new(String::new()),
+            files_synced: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            conn: Mutex::new(None),
         })
     }
 
@@ -120,12 +132,25 @@ impl Daemon {
     async fn get_status(&mut self) -> HashMap<String, String> {
         let cfg = self.state.config.lock().unwrap();
         let status = self.state.current_status();
+        let (tr, to) = *self.state.progress.lock().unwrap();
+        let speed = self.state.speed.lock().unwrap().clone();
         let mut m = HashMap::new();
         m.insert("status".into(), status.as_str().to_string());
         m.insert("paused".into(), cfg.paused.to_string());
         m.insert("version".into(), APP_VERSION.to_string());
         m.insert("last_sync".into(), cfg.last_sync.clone());
         m.insert("last_sync_ok".into(), cfg.last_sync_ok.to_string());
+        m.insert(
+            "files_synced".into(),
+            self.state.files_synced.load(Ordering::SeqCst).to_string(),
+        );
+        m.insert(
+            "errors".into(),
+            self.state.errors.load(Ordering::SeqCst).to_string(),
+        );
+        m.insert("transferred".into(), tr.to_string());
+        m.insert("total".into(), to.to_string());
+        m.insert("speed".into(), speed);
         m
     }
 
@@ -389,15 +414,20 @@ async fn run_sync(
     let engine = { SyncEngine::new(state.config.lock().unwrap().clone()) };
     let state_clone = state.clone();
 
-    // Capture the session connection to emit signals from the async task.
-    let conn_for_signals = zbus::Connection::session().await.ok();
+    // Reuse the server's own D-Bus connection (the owner of `com.gdrive.Client`).
+    // Opening a fresh `Connection::session()` gave a different unique bus name,
+    // so D-Bus dropped every Progress/SpeedChanged/SyncFinished signal for
+    // clients subscribed to `com.gdrive.Client`.
+    let conn_for_signals = Some(emitter.connection().clone());
 
     // Decouple: launch the sync in background and respond now.
     tokio::task::spawn(async move {
-        // Reset progress/speed at startup.
+        // Reset progress/speed/counters at startup.
         {
             *state_clone.progress.lock().unwrap() = (0, 0);
             state_clone.speed.lock().unwrap().clear();
+            state_clone.files_synced.store(0, Ordering::SeqCst);
+            state_clone.errors.store(0, Ordering::SeqCst);
         }
 
         // Forwarding task: watches the shared state and emits D-Bus signals
@@ -417,7 +447,11 @@ async fn run_sync(
                     let path = daemon_object_path();
                     if let Ok(emitter) = zbus::object_server::SignalEmitter::new(conn, path) {
                         if tr > 0 || to > 0 {
-                            let txt = format!("{tr} / {to}");
+                            let txt = format!(
+                                "{} / {}",
+                                format_size(tr.min(i64::MAX as u64) as i64),
+                                format_size(to.min(i64::MAX as u64) as i64)
+                            );
                             if txt != last_txt {
                                 let _ = emitter.progress(&txt, tr, to).await;
                                 last_txt = txt;
@@ -447,23 +481,37 @@ async fn run_sync(
                 if let Some(sp) = speed {
                     *s = sp.to_string();
                 }
-                let _ = line;
+                if is_file_action_line(line) {
+                    state_hook.files_synced.fetch_add(1, Ordering::SeqCst);
+                }
+                if is_error_line(line) {
+                    state_hook.errors.fetch_add(1, Ordering::SeqCst);
+                }
             })
         })
         .await;
 
         let mut ok = false;
+        let now_str = Local::now().format("%d/%m/%Y %H:%M").to_string();
         let message = match result {
             Ok(Ok(o)) => {
                 ok = o.ok;
                 {
                     let mut cfg = state_clone.config.lock().unwrap();
+                    cfg.last_sync = now_str;
                     cfg.last_sync_ok = o.ok;
                     let _ = save_config(&cfg);
                 }
                 o.message
             }
             Ok(Err(e)) => {
+                state_clone.errors.fetch_add(1, Ordering::SeqCst);
+                {
+                    let mut cfg = state_clone.config.lock().unwrap();
+                    cfg.last_sync = now_str;
+                    cfg.last_sync_ok = false;
+                    let _ = save_config(&cfg);
+                }
                 set_status_nosignal(&state_clone, SyncStatus::Error);
                 log_write(
                     &state_clone.config.lock().unwrap(),
@@ -475,6 +523,7 @@ async fn run_sync(
                 e.message()
             }
             Err(e) => {
+                state_clone.errors.fetch_add(1, Ordering::SeqCst);
                 set_status_nosignal(&state_clone, SyncStatus::Error);
                 format!("join error: {e}")
             }
@@ -563,7 +612,9 @@ pub async fn build_server(state: Arc<SharedState>) -> zbus::Result<zbus::Connect
     let actions = GtkActions {
         state: state.clone(),
     };
-    let fdo_app = FdoApplication { state };
+    let fdo_app = FdoApplication {
+        state: state.clone(),
+    };
 
     let conn = zbus::connection::Builder::session()?
         .serve_at("/com/gdrive/Client", daemon)?
@@ -583,6 +634,8 @@ pub async fn build_server(state: Arc<SharedState>) -> zbus::Result<zbus::Connect
     if !matches!(reply, RequestNameReply::PrimaryOwner) {
         return Err(zbus::Error::NameTaken);
     }
+
+    *state.conn.lock().unwrap() = Some(conn.clone());
 
     log_write(
         &load_config_or_default(),
@@ -628,9 +681,10 @@ pub fn spawn_periodic_scheduler(state: Arc<SharedState>) {
 
             if let Some(secs) = interval {
                 if !paused && !state.syncing.load(Ordering::SeqCst) {
-                    // Trigger a sync without a method emitter: reuses run_sync
-                    // with an emitter rebuilt from the session connection.
-                    if let Ok(conn) = zbus::Connection::session().await {
+                    // Reuse the server's bus connection so emitted signals come
+                    // from the owner of `com.gdrive.Client`.
+                    let conn = state.conn.lock().unwrap().clone();
+                    if let Some(conn) = conn {
                         let path = daemon_object_path();
                         if let Ok(emitter) = zbus::object_server::SignalEmitter::new(&conn, path) {
                             let _ = run_sync(&state, &emitter).await;
@@ -767,9 +821,11 @@ fn start_watcher(
     Ok(rx)
 }
 
-/// Triggers a sync from the watcher, rebuilding the D-Bus emitter.
+/// Triggers a sync from the watcher, rebuilding the D-Bus emitter on the
+/// server's own connection.
 async fn trigger_sync_from_watcher(state: &Arc<SharedState>) {
-    if let Ok(conn) = zbus::Connection::session().await {
+    let conn = state.conn.lock().unwrap().clone();
+    if let Some(conn) = conn {
         let path = daemon_object_path();
         if let Ok(emitter) = zbus::object_server::SignalEmitter::new(&conn, path) {
             let _ = run_sync(state, &emitter).await;

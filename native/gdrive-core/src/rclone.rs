@@ -74,15 +74,52 @@ pub fn rclone_is_authorized() -> bool {
     run_ok(&["about", &rclone_remote(), "--json"], 30).is_some()
 }
 
-/// List of first-level folders (`rclone lsd <remote>`) in lexicographic order.
+/// List of first-level folders (`rclone lsd <remote>`) in the order returned
+/// by rclone, preserving spaces in folder names (e.g. `Google AI Studio`).
 pub fn rclone_lsd(remote: &str) -> Vec<String> {
     let Ok(out) = run(&["lsd", remote], 30) else {
         return vec![];
     };
-    out.lines()
-        .filter_map(|l| l.split_whitespace().last())
-        .map(|s| s.to_string())
+    parse_lsd_output(&out)
+}
+
+/// Parses `rclone lsd` output, skipping the 4 fixed metadata columns
+/// (`size`, `date`, `time`, `count`) so folder names containing spaces are kept
+/// intact.
+pub fn parse_lsd_output(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let mut rest = trimmed;
+            for _ in 0..4 {
+                let idx = rest.find(char::is_whitespace)?;
+                rest = rest[idx..].trim_start();
+            }
+            if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            }
+        })
         .collect()
+}
+
+/// `true` if a verbose rclone log line represents a completed file transfer
+/// or mutation (`Copied`, `Deleted`, `Moved`, `Updated`).
+pub fn is_file_action_line(line: &str) -> bool {
+    line.contains(": Copied (")
+        || line.contains(": Deleted")
+        || line.contains(": Moved (")
+        || line.contains(": Updated ")
+}
+
+/// `true` if an rclone log line reports an error.
+pub fn is_error_line(line: &str) -> bool {
+    line.contains("ERROR :") || line.contains("ERROR:")
 }
 
 /// Signs out: deletes the remote from the config (`rclone config delete`).

@@ -9,6 +9,7 @@ no-ops; the UI may then opt for a fallback.
 """
 
 import json
+import time
 
 import gi
 gi.require_version("Gio", "2.0")
@@ -36,6 +37,7 @@ class DaemonClient(GObject.Object):
         "finished": (GObject.SignalFlags.RUN_FIRST, None, (bool, str)),
         "progress": (GObject.SignalFlags.RUN_FIRST, None, (str, int, int)),
         "speed-changed": (GObject.SignalFlags.RUN_FIRST, None, (str,)),
+        "stats-updated": (GObject.SignalFlags.RUN_FIRST, None, (object,)),
         "available-changed": (GObject.SignalFlags.RUN_FIRST, None, (bool,)),
     }
 
@@ -48,6 +50,7 @@ class DaemonClient(GObject.Object):
         self._conn = None
         self._subs = {}
         self._checking = False
+        self._last_stats_poll = 0.0
 
         ALIASES = {
             "idle": "status.idle",
@@ -162,6 +165,10 @@ class DaemonClient(GObject.Object):
             transferred = int(transferred)
             total = int(total)
             GLib.idle_add(self.emit, "progress", text, transferred, total)
+            now = time.monotonic()
+            if now - self._last_stats_poll >= 2.0:
+                self._last_stats_poll = now
+                GLib.idle_add(self.refresh_status)
         except Exception:
             pass
 
@@ -177,6 +184,7 @@ class DaemonClient(GObject.Object):
             ok, message = params.unpack()
             GLib.idle_add(self.emit, "finished", bool(ok), message)
             GLib.idle_add(self.emit, "speed-changed", "—")
+            GLib.idle_add(self.refresh_status)
         except Exception:
             pass
 
@@ -298,6 +306,17 @@ class DaemonClient(GObject.Object):
             status = d.get("status", "idle")
             paused = d.get("paused", "false") == "true"
             self._apply_status(status, paused)
+            self.emit("stats-updated", d)
+            if status == "syncing":
+                tr = int(d.get("transferred") or 0)
+                to = int(d.get("total") or 0)
+                speed = d.get("speed") or ""
+                if tr > 0 or to > 0:
+                    from .helpers import format_size
+                    txt = f"{format_size(tr)} / {format_size(to)}"
+                    self.emit("progress", txt, tr, to)
+                if speed:
+                    self.emit("speed-changed", speed)
         except Exception:
             pass
 

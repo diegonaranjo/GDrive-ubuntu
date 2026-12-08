@@ -105,6 +105,7 @@ class DriveWindow(Adw.ApplicationWindow):
         sync_mgr.connect("status-changed", lambda _, s: self._status_pg.on_status(s))
         sync_mgr.connect("progress", lambda _, t, tr, to: self._status_pg.on_progress(t, tr, to))
         sync_mgr.connect("speed-changed", lambda _, sp: self._status_pg.on_speed(sp))
+        sync_mgr.connect("stats-updated", lambda _, d: self._status_pg.on_stats(d))
         sync_mgr.connect("finished", self._on_sync_finished)
 
         sync_mgr.connect("status-changed", lambda _, s: self._update_sidebar_badge(s))

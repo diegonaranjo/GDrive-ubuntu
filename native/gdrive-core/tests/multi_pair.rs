@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use gdrive_core::config::{Config, SyncPair};
+use gdrive_core::rclone::{is_error_line, is_file_action_line, parse_lsd_output};
 use gdrive_core::sync::{normalize_remote_path, sibling_excludes, SyncEngine};
 
 #[test]
@@ -127,4 +128,31 @@ fn config_deserializes_legacy_json_without_sync_pairs() {
 fn bisync_prefix_for_sanitizes_remote_subpath_and_local_path() {
     let prefix = SyncEngine::bisync_prefix_for("gdrive:Photos", Path::new("/data/Photos"));
     assert_eq!(prefix, "gdrive_Photos..data_Photos");
+}
+
+#[test]
+fn parse_lsd_output_preserves_spaces_in_folder_names() {
+    let out = "           0 2026-12-08 11:16:36        -1 Digitar\n\
+               0 2026-08-03 16:04:11        -1 Google AI Studio\n\
+               0 2026-12-08 11:44:56        -1 Imagenes\n";
+    assert_eq!(
+        parse_lsd_output(out),
+        vec!["Digitar", "Google AI Studio", "Imagenes"]
+    );
+}
+
+#[test]
+fn rclone_line_classifiers_detect_file_actions_and_errors() {
+    assert!(is_file_action_line(
+        "2026/12/08 11:45:20 INFO  : photo.jpg: Copied (new)"
+    ));
+    assert!(is_file_action_line(
+        "2026/12/08 11:45:21 INFO  : old.txt: Deleted"
+    ));
+    assert!(!is_file_action_line(
+        "2026/12/08 11:45:22 INFO  : 10 MiB / 20 MiB, 50%, 1 MiB/s, ETA 10s"
+    ));
+    assert!(is_error_line(
+        "2026/12/08 11:45:23 ERROR : photo.jpg: Failed to copy"
+    ));
 }

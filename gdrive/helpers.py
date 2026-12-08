@@ -336,8 +336,10 @@ def rclone_lsd(remote):
         dirs = []
         if r.returncode == 0 and r.stdout.strip():
             for line in r.stdout.strip().split("\n"):
-                parts = line.strip().split()
-                if parts:
+                parts = line.strip().split(None, 4)
+                if len(parts) == 5:
+                    dirs.append(parts[4])
+                elif parts:
                     dirs.append(parts[-1])
         return dirs
     except Exception:
