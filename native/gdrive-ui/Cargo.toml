@@ -33,7 +33,7 @@ tempfile = "3"
 [lints.rust]
 unsafe_code = { level = "forbid", priority = 3 }
 nonstandard_style = { level = "deny", priority = -2 }
-future-incompatible = { level = "warn", priority = -3 }
+future_incompatible = { level = "warn", priority = -3 }
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
