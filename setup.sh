@@ -25,9 +25,10 @@ warn() { echo -e "${YELLOW}[!]${NC} $1"; }
 log "Checking runtime dependencies..."
 command -v rclone >/dev/null 2>&1 \
     || warn "Missing rclone. Install from https://rclone.org/install/"
-ldconfig -p 2>/dev/null | grep -q 'libgtk-4\.so' \
+LDCONFIG_CACHE="$(ldconfig -p 2>/dev/null || true)"
+grep -q 'libgtk-4\.so\.1' <<<"$LDCONFIG_CACHE" \
     || warn "Missing libgtk-4-1. Install: sudo apt install libgtk-4-1 libadwaita-1-0"
-ldconfig -p 2>/dev/null | grep -q 'libadwaita-1\.so' \
+grep -q 'libadwaita-1\.so\.0' <<<"$LDCONFIG_CACHE" \
     || warn "Missing libadwaita-1-0. Install: sudo apt install libadwaita-1-0"
 
 # ── 2. Icons ────────────────────────────────────────────────────────────────

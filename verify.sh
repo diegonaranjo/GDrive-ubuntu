@@ -39,8 +39,9 @@ info() {
 
 # ── Dependencies ────────────────────────────────────────────────────────────
 echo "Dependencies:"
-check "libgtk-4-1" "ldconfig -p | grep -q 'libgtk-4\.so'"
-check "libadwaita-1-0" "ldconfig -p | grep -q 'libadwaita-1\.so'"
+LDCONFIG_CACHE="$(ldconfig -p 2>/dev/null || true)"
+check "libgtk-4-1" "grep -q 'libgtk-4\.so\.1' <<<\"\$LDCONFIG_CACHE\""
+check "libadwaita-1-0" "grep -q 'libadwaita-1\.so\.0' <<<\"\$LDCONFIG_CACHE\""
 check "nautilus" "command -v nautilus"
 check "python3-nautilus" "python3 -c \"import gi; gi.require_version('Nautilus','4.1')\""
 check "rclone" "command -v rclone"
