@@ -33,7 +33,7 @@ verify.sh              # verifies the installation (packaged or per-user)
 Makefile               # build / check-deb / appimage / check-appimage / smoke-appimage / install / verify / uninstall targets
 native/gdrive-core/    # native Rust core: config, sync (rclone bisync multi-pair), logging, i18n, D-Bus daemon + ksni tray
 native/gdrive-ui/      # native Rust GTK4/libadwaita window (6 pages, GIO D-Bus client)
-DEBIAN/                # control (version 2.0.0 + arch placeholder), postinst, postrm
+DEBIAN/                # control (version 2.1.0 + arch placeholder), postinst, postrm
 nautilus-extension/    # standalone Python Nautilus extension (context menu) + unit tests
 icons/                 # google-drive.svg + Lucide theme
 desktop-files/         # .desktop launchers (`@GDRIVE_LAUNCHER@` resolved by build-deb.sh)

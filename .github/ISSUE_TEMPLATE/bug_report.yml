@@ -29,7 +29,7 @@ body:
       label: Environment
       description: Distribution, app version, rclone version, Wayland or X11.
       placeholder: |
-        Ubuntu 26.04 (GNOME, Wayland), GDrive 2.0.0, rclone 1.74.3
+        Ubuntu 26.04 (GNOME, Wayland), GDrive 2.1.0, rclone 1.74.3
     validations:
       required: true
   - type: textarea

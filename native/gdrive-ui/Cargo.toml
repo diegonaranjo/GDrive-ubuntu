@@ -1,6 +1,6 @@
 [package]
 name = "gdrive-ui"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "GDrive native GTK4/libadwaita UI."
 license = "MIT"

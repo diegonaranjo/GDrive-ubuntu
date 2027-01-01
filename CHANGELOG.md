@@ -4,64 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [2.0.0] - 2026-12-08
-
-### Added
-
-- **Native Rust GTK4/libadwaita UI (`native/gdrive-ui`)**: completed all six
-  pages (`Status`, `Account`, `Sync`, `Folders`, `Settings`, `Activity`),
-  additional multi-pair management, live status stats (`files_synced`, `errors`,
-  human-readable progress, pause/resume toggle), `GDRIVE_CONFIG_DIR` isolation,
-  128 KB log tail reader, ZIP log export, ES/EN live language switch, first-run
-  OAuth prompt, keyboard shortcuts, and embedded CSS fallback.
-- **Integrated StatusNotifierItem tray (`ksni`) inside `gdrive-daemon`**:
-  replaced the separate Python/GTK3 `gdrive-tray.py` process and
-  `gdrive-tray.service` (~55 MB RSS saved).
-- **Bidirectional multi-pair synchronization**: added `Config.sync_pairs` with
-  automatic sibling subpath `--exclude` injection on parent pairs,
-  `--drive-stop-on-upload-limit`, and per-pair fault isolation.
-
-### Changed
-
-- Removed the legacy Python UI (`gdrive-app.py`, `gdrive-tray.py`, `gdrive/`)
-  and updated `DEBIAN/control`, `build-deb.sh`, `setup.sh`, `launch.sh`,
-  `verify.sh`, `tools/check-deb.sh`, `tools/demo-screenshot.sh`, and CI to
-  build, test, and package the pure-Rust stack (`gdrive-daemon` + `gdrive-ui` /
-  `gdrive`) alongside the standalone `nautilus-extension/`.
-
-### Fixed
-
-- D-Bus progress/speed/finish signals in `gdrive-daemon` now emit from the
-  bus owner connection instead of a fresh secondary connection, and
-  `rclone_lsd` preserves spaces in remote folder names.
-- Synchronization aborted with `403 propertyLengthLimitExceeded` (and then
-  demanded `--resync` forever) because `--metadata` sent the
-  `user.Zone.Identifier` xattr as a 241-byte `zone.identifier` property, over
-  Drive's 124-byte limit. `--metadata` is no longer passed — rclone's metadata
-  filters do not drop that key — and the now-inert `store_metadata` setting,
-  toggle and D-Bus field were removed.
-- A broken bisync baseline now self-heals: on `Bisync aborted. Must run
-  --resync to recover.` the engine retries the pair exactly once with
-  `--resync --resync-mode newer`, instead of failing every run until a manual
-  resync.
-
-## [Unreleased]
+## [2.1.0] - 2027-01-01
 
 ### Added
 
 - **Portable AppImage packaging**: `build-appimage.sh` compiles both Rust
-  binaries, stages an AppDir (daemon, UI, theme, icons, desktop entry,
-  `launch.sh`) with an `AppRun` that starts the daemon and then the UI from
-  `$APPDIR/usr/bin`, and builds the `.AppImage` with linuxdeploy + its GTK
-  plugin + appimagetool. `launch.sh` now resolves the standard AppDir
-  `usr/bin` layout; the UI and tray find theme/icons under
-  `usr/share/gdrive/`, and autostart points at `$APPIMAGE` instead of the
-  temporary mount path. GTK4/libadwaita are bundled; `rclone` remains an
-  external requirement; the Nautilus extension and systemd user unit are not
-  bundled. `tools/check-appimage.sh`, `make appimage`/`make check-appimage`,
-  and a new CI `Package (AppImage)` job on `ubuntu-24.04` cover it. Minimum
-  supported Ubuntu is now 24.04 LTS.
-
+  binaries (`gdrive-daemon` + `gdrive-ui`), stages an AppDir with the theme,
+  icons, desktop entry, `launch.sh` and the GTK4/libadwaita runtime deployed by
+  linuxdeploy's GTK 4 plugin, and produces the `.AppImage` with `appimagetool`.
+  Tool versions are pinned: linuxdeploy `1-alpha-20251107-1`, appimagetool
+  `1.9.1`, GTK plugin commit `87d45fbe85bfcb31d885c4c66baba34b26443997`.
+- **`appimage/AppRun`**: AppImage entry point that starts the daemon and then
+  the UI from `$APPDIR/usr/bin` (through the shared `gdrive-launch` launcher).
+- **`tools/check-appimage.sh`**: builds/extracts the AppImage and asserts the
+  AppDir contents, desktop entry, icon, bundled GTK4/libadwaita runtime,
+  APPDir-aware launcher, and the absence of the Nautilus extension, systemd
+  user unit and bundled `rclone`.
+- **`tools/smoke-appimage.sh`**: starts the AppImage under Xvfb + an isolated
+  D-Bus session with an isolated config/home and asserts that both
+  `com.gdrive.Client` (daemon) and `com.gdrive.ClientUI` (UI) own their bus
+  names.
+- **Makefile and CI**: `make appimage`, `make check-appimage` and
+  `make smoke-appimage`; a new CI `Package (AppImage)` job on `ubuntu-24.04`
+  builds, checks, smoke-tests and uploads the AppImage artifact alongside the
+  `.deb`.
 - `tools/githooks/commit-msg` refuses a commit whose subject already exists in
   the last 60 commits: a heredoc message pasted from an earlier commit silently
   describes the wrong change, and it happened twice in one session. A
@@ -119,6 +85,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`launch.sh` is now AppDir-aware**: it resolves `gdrive-daemon` and
+  `gdrive-ui` from `$APPDIR/usr/bin` (and the script-relative `usr/bin`
+  layout) in addition to the clone, user and system paths. Inside an AppImage
+  it skips the systemd user unit, runs the UI in the foreground, and stays
+  alive while the daemon it started runs so the AppImage stays mounted for the
+  tray and sync. Outside an AppImage the previous background-launch behavior is
+  preserved.
+- **AppDir resource resolution**: `gdrive-ui` and the tray find the theme and
+  flat icon bundle under `usr/share/gdrive/{theme,icons}` relative to `usr/bin`
+  (and via `$APPDIR`); the autostart entry uses `$APPIMAGE` when running from
+  an AppImage instead of the temporary mount path.
+- **Minimum supported Ubuntu is 24.04 LTS** (GTK 4.10+ / libadwaita 1.4+),
+  which is also the AppImage CI runner.
 - **The `.deb` installs the application.** `build-deb.sh` now stages the Python
   package, the window and tray scripts, the launcher, the theme, the icons and
   the compiled daemon, and creates `/usr/bin/gdrive` (the window) and
@@ -138,6 +117,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Bundled GTK4 runtime completeness**: linuxdeploy's excludelist skipped
+  `libfribidi`, `libharfbuzz`, `libfontconfig` and `libwayland-client`, which
+  are absent on a clean minimal Ubuntu 24.04 install. `build-appimage.sh` now
+  force-deploys them with `--library`, and `tools/check-appimage.sh` asserts
+  they are bundled.
 - The published package was `Architecture: all` while shipping a compiled
   daemon; `build-deb.sh` now substitutes `dpkg --print-architecture` into the
   control file, which keeps `any` only as a documented placeholder.
@@ -185,6 +169,47 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   only, and its example said "GDrive 1.0.0". It now names both user units and
   the current version, so the first thing a triager sees is the log of the unit
   that actually runs the sync.
+
+## [2.0.0] - 2026-12-08
+
+### Added
+
+- **Native Rust GTK4/libadwaita UI (`native/gdrive-ui`)**: completed all six
+  pages (`Status`, `Account`, `Sync`, `Folders`, `Settings`, `Activity`),
+  additional multi-pair management, live status stats (`files_synced`, `errors`,
+  human-readable progress, pause/resume toggle), `GDRIVE_CONFIG_DIR` isolation,
+  128 KB log tail reader, ZIP log export, ES/EN live language switch, first-run
+  OAuth prompt, keyboard shortcuts, and embedded CSS fallback.
+- **Integrated StatusNotifierItem tray (`ksni`) inside `gdrive-daemon`**:
+  replaced the separate Python/GTK3 `gdrive-tray.py` process and
+  `gdrive-tray.service` (~55 MB RSS saved).
+- **Bidirectional multi-pair synchronization**: added `Config.sync_pairs` with
+  automatic sibling subpath `--exclude` injection on parent pairs,
+  `--drive-stop-on-upload-limit`, and per-pair fault isolation.
+
+### Changed
+
+- Removed the legacy Python UI (`gdrive-app.py`, `gdrive-tray.py`, `gdrive/`)
+  and updated `DEBIAN/control`, `build-deb.sh`, `setup.sh`, `launch.sh`,
+  `verify.sh`, `tools/check-deb.sh`, `tools/demo-screenshot.sh`, and CI to
+  build, test, and package the pure-Rust stack (`gdrive-daemon` + `gdrive-ui` /
+  `gdrive`) alongside the standalone `nautilus-extension/`.
+
+### Fixed
+
+- D-Bus progress/speed/finish signals in `gdrive-daemon` now emit from the
+  bus owner connection instead of a fresh secondary connection, and
+  `rclone_lsd` preserves spaces in remote folder names.
+- Synchronization aborted with `403 propertyLengthLimitExceeded` (and then
+  demanded `--resync` forever) because `--metadata` sent the
+  `user.Zone.Identifier` xattr as a 241-byte `zone.identifier` property, over
+  Drive's 124-byte limit. `--metadata` is no longer passed — rclone's metadata
+  filters do not drop that key — and the now-inert `store_metadata` setting,
+  toggle and D-Bus field were removed.
+- A broken bisync baseline now self-heals: on `Bisync aborted. Must run
+  --resync to recover.` the engine retries the pair exactly once with
+  `--resync --resync-mode newer`, instead of failing every run until a manual
+  resync.
 
 ## [1.2.0] - 2026-11-02
 

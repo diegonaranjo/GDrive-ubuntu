@@ -185,7 +185,7 @@ Expected: `enabled`, symlink in `graphical-session.target.wants/`,
 
 ```bash
 make appimage          # or: ./build-appimage.sh
-./build/google-drive-ubuntu-2.0.0-x86_64.AppImage
+./build/google-drive-ubuntu-2.1.0-x86_64.AppImage
 ```
 
 The AppImage is a portable bundle: it contains `gdrive-daemon`, `gdrive-ui`,
@@ -377,7 +377,7 @@ GDrive/
 
 ## Versioning
 
-- **Version**: 2.0.0
+- **Version**: 2.1.0
 - **Compatibility**: Ubuntu 24.04 LTS+
 - **License**: see the [LICENSE](LICENSE) file
 
