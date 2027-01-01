@@ -49,6 +49,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Portable AppImage packaging**: `build-appimage.sh` compiles both Rust
+  binaries, stages an AppDir (daemon, UI, theme, icons, desktop entry,
+  `launch.sh`) with an `AppRun` that starts the daemon and then the UI from
+  `$APPDIR/usr/bin`, and builds the `.AppImage` with linuxdeploy + its GTK
+  plugin + appimagetool. `launch.sh` now resolves the standard AppDir
+  `usr/bin` layout; the UI and tray find theme/icons under
+  `usr/share/gdrive/`, and autostart points at `$APPIMAGE` instead of the
+  temporary mount path. GTK4/libadwaita are bundled; `rclone` remains an
+  external requirement; the Nautilus extension and systemd user unit are not
+  bundled. `tools/check-appimage.sh`, `make appimage`/`make check-appimage`,
+  and a new CI `Package (AppImage)` job on `ubuntu-24.04` cover it. Minimum
+  supported Ubuntu is now 24.04 LTS.
+
 - `tools/githooks/commit-msg` refuses a commit whose subject already exists in
   the last 60 commits: a heredoc message pasted from an earlier commit silently
   describes the wrong change, and it happened twice in one session. A

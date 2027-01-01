@@ -383,10 +383,11 @@ pub fn toggle_autostart(enable: bool) {
         let launcher = find_autostart_exec(
             std::env::current_exe().ok().as_deref(),
             std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+            std::env::var_os("APPIMAGE").map(PathBuf::from).as_deref(),
         );
         let entry = format!(
             "[Desktop Entry]\nType=Application\nName=Google Drive\n\
-             Exec={launcher} --background\nIcon=google-drive\nTerminal=false\n\
+             Exec=\"{launcher}\" --background\nIcon=google-drive\nTerminal=false\n\
              Hidden=false\nX-GNOME-Autostart-enabled=true\n"
         );
         let _ = std::fs::write(file, entry);
@@ -395,7 +396,12 @@ pub fn toggle_autostart(enable: bool) {
     }
 }
 
-fn find_autostart_exec(exe: Option<&Path>, home: Option<&Path>) -> String {
+fn find_autostart_exec(exe: Option<&Path>, home: Option<&Path>, appimage: Option<&Path>) -> String {
+    if let Some(appimage) = appimage {
+        if appimage.is_file() {
+            return appimage.to_string_lossy().to_string();
+        }
+    }
     if let Some(h) = home {
         let user_bin = h.join(".local/bin/gdrive-ui");
         if user_bin.is_file() {
@@ -469,6 +475,33 @@ mod tests {
         assert_eq!(
             parse_lsd_output(raw),
             vec!["Digitar", "Google AI Studio", "Imagenes"]
+        );
+    }
+
+    #[test]
+    fn find_daemon_binary_finds_appdir_sibling() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ui = tmp.path().join("usr/bin/gdrive-ui");
+        let daemon = tmp.path().join("usr/bin/gdrive-daemon");
+        std::fs::create_dir_all(ui.parent().unwrap()).unwrap();
+        std::fs::write(&daemon, "bin").unwrap();
+        assert_eq!(find_daemon_binary(None, Some(&ui), None), Some(daemon));
+    }
+
+    #[test]
+    fn find_autostart_exec_prefers_appimage_over_mount_path() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let appimage = tmp.path().join("GDrive.AppImage");
+        std::fs::write(&appimage, "elf").unwrap();
+        let mounted_ui = tmp.path().join("mount/usr/bin/gdrive-ui");
+
+        assert_eq!(
+            find_autostart_exec(Some(&mounted_ui), None, Some(&appimage)),
+            appimage.to_string_lossy().to_string()
+        );
+        assert_eq!(
+            find_autostart_exec(Some(&mounted_ui), None, None),
+            mounted_ui.to_string_lossy().to_string()
         );
     }
 

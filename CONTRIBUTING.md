@@ -16,7 +16,7 @@ tolerated.
 
 ### Prerequisites
 
-- Ubuntu 22.04 LTS+ (or any distro shipping GNOME and GTK 4.10+)
+- Ubuntu 24.04 LTS+ (or any distro shipping GNOME and GTK 4.10+ / libadwaita 1.4+)
 - `libgtk-4-dev` and `libadwaita-1-dev` (to compile `native/gdrive-ui`)
 - `rclone` ([install](https://rclone.org/install/))
 - A stable Rust toolchain with `rustfmt` and `clippy` (see below)
@@ -54,6 +54,7 @@ nautilus-extension/      # Standalone Python Nautilus context-menu extension + t
 launch.sh                # launches daemon + native UI
 setup.sh                 # user-scoped install
 build-deb.sh             # builds the .deb package
+build-appimage.sh       # builds the portable .AppImage
 ```
 
 ### Architecture at a glance
@@ -188,6 +189,9 @@ request:
   `cargo test --locked`, `cargo build --release --locked`.
 - Nautilus extension: syntax compilation and label unit tests.
 - Package: builds and verifies the `.deb` via `tools/check-deb.sh`.
+- AppImage: builds the portable AppImage on `ubuntu-24.04`, verifies it via
+  `tools/check-appimage.sh`, and smoke-tests it under Xvfb + D-Bus via
+  `tools/smoke-appimage.sh`.
 
 ## Reporting issues
 

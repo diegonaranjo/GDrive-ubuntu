@@ -566,6 +566,7 @@ pub fn resolve_icon_theme_path_with_env(
     if let Some(exe_path) = exe {
         if let Some(dir) = exe_path.parent() {
             candidates.push(dir.join("icons"));
+            candidates.push(dir.join("../share/gdrive/icons"));
             candidates.push(dir.join("../../icons"));
             candidates.push(dir.join("../../../icons"));
         }
@@ -737,6 +738,23 @@ mod tests {
         assert_eq!(
             PathBuf::from(&from_repo),
             std::fs::canonicalize(&repo_icons).unwrap()
+        );
+    }
+
+    #[test]
+    fn resolve_icon_theme_path_finds_appdir_share_layout() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let fake_exe = tmp.path().join("usr/bin/gdrive-daemon");
+        std::fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
+        let appdir_icons = tmp.path().join("usr/share/gdrive/icons");
+        std::fs::create_dir_all(&appdir_icons).unwrap();
+        std::fs::write(appdir_icons.join("gdrive-status-symbolic.svg"), "<svg/>").unwrap();
+
+        let resolved =
+            resolve_icon_theme_path_with_env(Some(&fake_exe), tmp.path(), None, None, &[]);
+        assert_eq!(
+            PathBuf::from(resolved),
+            std::fs::canonicalize(&appdir_icons).unwrap()
         );
     }
 

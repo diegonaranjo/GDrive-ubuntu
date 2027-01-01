@@ -157,3 +157,55 @@ jobs:
           name: google-drive-ubuntu-deb
           path: build/*.deb
           if-no-files-found: error
+
+  appimage:
+    name: Package (AppImage)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install GTK4 / libadwaita / AppImage build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgtk-4-dev libadwaita-1-dev \
+            librsvg2-dev librsvg2-bin \
+            libgirepository1.0-dev libglib2.0-dev libgdk-pixbuf-2.0-dev \
+            patchelf desktop-file-utils file curl
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            native/gdrive-core
+            native/gdrive-ui
+
+      - name: Script syntax
+        run: |
+          bash -n build-appimage.sh
+          bash -n tools/check-appimage.sh
+          bash -n appimage/AppRun
+
+      - name: Build the AppImage
+        run: ./build-appimage.sh
+
+      - name: Check the AppImage contents
+        run: ./tools/check-appimage.sh build/google-drive-ubuntu-*-x86_64.AppImage
+
+      - name: Install AppImage smoke test dependencies
+        run: sudo apt-get install -y xvfb xauth dbus rclone
+
+      - name: Smoke test the AppImage (Xvfb + D-Bus)
+        run: ./tools/smoke-appimage.sh build/google-drive-ubuntu-*-x86_64.AppImage
+
+      - name: Upload the AppImage
+        uses: actions/upload-artifact@v7
+        with:
+          name: google-drive-ubuntu-appimage
+          path: build/*.AppImage
+          if-no-files-found: error

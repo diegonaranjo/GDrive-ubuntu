@@ -24,9 +24,13 @@ tray (`gdrive-daemon`) + `rclone` synchronization.
 launch.sh              # launches gdrive-daemon + gdrive-ui
 install.sh             # retired root installer (kept in tree, not packaged)
 build-deb.sh           # builds the .deb: gdrive-daemon, gdrive-ui, icons, desktop entries
+build-appimage.sh     # builds the portable .AppImage (AppDir + linuxdeploy GTK plugin + appimagetool)
+appimage/AppRun         # AppImage entry point: daemon + UI from $APPDIR/usr/bin
 tools/check-deb.sh     # asserts the built .deb contains runnable Rust ELF binaries
+tools/check-appimage.sh # asserts the built .AppImage layout and bundled runtime
+tools/smoke-appimage.sh # runs the AppImage under Xvfb + D-Bus and asserts daemon + UI
 verify.sh              # verifies the installation (packaged or per-user)
-Makefile               # build / check-deb / install / verify / uninstall targets
+Makefile               # build / check-deb / appimage / check-appimage / smoke-appimage / install / verify / uninstall targets
 native/gdrive-core/    # native Rust core: config, sync (rclone bisync multi-pair), logging, i18n, D-Bus daemon + ksni tray
 native/gdrive-ui/      # native Rust GTK4/libadwaita window (6 pages, GIO D-Bus client)
 DEBIAN/                # control (version 2.0.0 + arch placeholder), postinst, postrm
@@ -58,6 +62,20 @@ without knowing which file wins:
   legacy Python UI files.
 - `install.sh` is the retired root installer. It stays in the tree but is not
   shipped in the package, and `make install` installs the `.deb`.
+- **AppImage** (`build-appimage.sh`, `appimage/AppRun`, `tools/check-appimage.sh`):
+  portable bundle built with linuxdeploy + its GTK plugin + appimagetool. It
+  stages both Rust binaries, the theme, icons, desktop entry and `launch.sh`
+  as `usr/bin/gdrive-launch`; `AppRun` invokes the launcher, which resolves
+  `$APPDIR/usr/bin/gdrive-daemon` and `$APPDIR/usr/bin/gdrive-ui`, starts the
+  daemon first, then the UI, and stays alive while the daemon it started runs
+  (so the AppImage stays mounted for the tray and sync). GTK4/libadwaita are
+  bundled; `rclone` remains an external runtime requirement. The Nautilus
+  extension and the `setup.sh` systemd user unit are intentionally excluded.
+  Minimum supported release is Ubuntu 24.04 LTS (the build also runs in CI on
+  `ubuntu-24.04`). The native UI resolves theme/icons from the AppDir layout
+  (`usr/share/gdrive/theme/theme.css`, `usr/share/gdrive/icons`); the tray
+  looks for `usr/share/gdrive/icons` relative to `usr/bin` as well as the
+  installed `/usr/share/gdrive/icons`.
 
 ### Architecture decisions
 
@@ -291,6 +309,10 @@ the push.
 
 # Build the package and assert its contents
 make build && make check-deb        # or: tools/check-deb.sh build/*.deb
+
+# Build and check the portable AppImage
+make appimage && make check-appimage  # or: tools/check-appimage.sh build/*.AppImage
+make smoke-appimage                 # or: tools/smoke-appimage.sh build/*.AppImage (needs Xvfb + D-Bus + rclone)
 
 # Verify the installation (packaged .deb or the per-user setup.sh one)
 ./verify.sh

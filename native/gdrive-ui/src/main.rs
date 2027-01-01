@@ -169,18 +169,10 @@ fn load_theme() {
 
     let css = gtk4::CssProvider::new();
     let mut loaded = false;
-    let mut candidates = vec![
-        PathBuf::from("theme/theme.css"),
-        PathBuf::from("/usr/share/gdrive/theme/theme.css"),
-    ];
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.insert(0, dir.join("theme/theme.css"));
-            candidates.insert(1, dir.join("../../../theme/theme.css"));
-        }
-    }
+    let exe = std::env::current_exe().ok();
+    let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
 
-    for cand in candidates {
+    for cand in theme_candidates(exe.as_deref(), appdir.as_deref()) {
         if cand.is_file() {
             css.load_from_path(&cand);
             loaded = true;
@@ -206,27 +198,95 @@ fn load_theme() {
     }
 }
 
+fn theme_candidates(
+    exe: Option<&std::path::Path>,
+    appdir: Option<&std::path::Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(appdir) = appdir.filter(|p| !p.as_os_str().is_empty()) {
+        candidates.push(appdir.join("usr/share/gdrive/theme/theme.css"));
+    }
+    if let Some(exe) = exe {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("theme/theme.css"));
+            candidates.push(dir.join("../share/gdrive/theme/theme.css"));
+            candidates.push(dir.join("../../../theme/theme.css"));
+        }
+    }
+    candidates.push(PathBuf::from("theme/theme.css"));
+    candidates.push(PathBuf::from("/usr/share/gdrive/theme/theme.css"));
+    candidates
+}
+
 fn icon_search_dirs() -> Vec<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+    let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    icon_search_dirs_for(
+        exe.as_deref(),
+        appdir.as_deref(),
+        xdg_data_home.as_deref(),
+        home.as_deref(),
+    )
+}
+
+fn icon_search_dirs_for(
+    exe: Option<&std::path::Path>,
+    appdir: Option<&std::path::Path>,
+    xdg_data_home: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(appdir) = appdir.filter(|p| !p.as_os_str().is_empty()) {
+        dirs.push(appdir.join("usr/share/gdrive/icons"));
+    }
+    if let Some(exe) = exe {
         if let Some(dir) = exe.parent() {
             dirs.push(dir.join("icons"));
+            dirs.push(dir.join("../share/gdrive/icons"));
             dirs.push(dir.join("../../../icons"));
         }
     }
     dirs.push(PathBuf::from("icons"));
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        let p = PathBuf::from(data_home);
-        if !p.as_os_str().is_empty() {
-            dirs.push(p.join("gdrive/icons"));
-        }
+    if let Some(p) = xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
+        dirs.push(p.join("gdrive/icons"));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let p = PathBuf::from(home);
-        if !p.as_os_str().is_empty() {
-            dirs.push(p.join(".local/share/gdrive/icons"));
-        }
+    if let Some(p) = home.filter(|p| !p.as_os_str().is_empty()) {
+        dirs.push(p.join(".local/share/gdrive/icons"));
     }
     dirs.push(PathBuf::from("/usr/share/gdrive/icons"));
     dirs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_candidates_cover_appdir_layout() {
+        let cands = theme_candidates(
+            Some(std::path::Path::new("/app/usr/bin/gdrive-ui")),
+            Some(std::path::Path::new("/app")),
+        );
+        assert_eq!(
+            cands[0],
+            PathBuf::from("/app/usr/share/gdrive/theme/theme.css")
+        );
+        assert!(cands.contains(&PathBuf::from(
+            "/app/usr/bin/../share/gdrive/theme/theme.css"
+        )));
+    }
+
+    #[test]
+    fn icon_search_dirs_cover_appdir_layout() {
+        let dirs = icon_search_dirs_for(
+            Some(std::path::Path::new("/app/usr/bin/gdrive-ui")),
+            Some(std::path::Path::new("/app")),
+            None,
+            None,
+        );
+        assert_eq!(dirs[0], PathBuf::from("/app/usr/share/gdrive/icons"));
+        assert!(dirs.contains(&PathBuf::from("/app/usr/bin/../share/gdrive/icons")));
+    }
 }
