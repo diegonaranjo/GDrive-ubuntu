@@ -1,0 +1,366 @@
+namespace gdrivebld
+
+/// Configuration subdirectory (relative to `$HOME`), mirroring the Rust `CONFIG_DIR`.
+pub const CONFIG_DIR: str = ".config/gdrive"
+
+/// Additional synchronization pair mapping a local directory to a remote subpath.
+@derive(std.Json)
+pub struct SyncPair {
+    /// Local absolute directory path.
+    pub local_path: str,
+    /// Remote path on the rclone remote (e.g. `gdrive:Photos` or `Photos`).
+    pub remote_path: str,
+    /// Whether this pair participates in synchronization.
+    pub enabled: bool,
+}
+
+/// Complete configuration. Missing or wrong-typed JSON fields fall back to
+/// [`config_default`], mirroring serde's `#[serde(default)]`.
+@derive(std.Json)
+pub struct Config {
+    /// Local synchronization folder (absolute or relative path).
+    pub sync_dir: str,
+    /// Additional bidirectional synchronization pairs (`local_path` to `remote_path`).
+    pub sync_pairs: Vec<SyncPair>,
+    /// Automatic sync interval (`manual`, `5min`, `15min`, `30min`, `1hr`).
+    pub sync_interval: str,
+    /// `true` if real-time change detection (inotify watcher) is enabled.
+    pub watch_changes: bool,
+    /// `true` if synchronization is paused by the user.
+    pub paused: bool,
+    /// Global rclone bandwidth limit (empty string = no limit).
+    pub bandwidth_limit: str,
+    /// Download bandwidth limit (empty string = no limit).
+    pub download_limit: str,
+    /// Upload bandwidth limit (empty string = no limit).
+    pub upload_limit: str,
+    /// Folders selected for selective synchronization.
+    pub selected_folders: Vec<str>,
+    /// Glob patterns excluded from the sync.
+    pub excluded_patterns: Vec<str>,
+    /// Synchronization mode (`mirror`, `stream`, `selective`).
+    pub sync_mode: str,
+    /// `true` if desktop notifications are enabled.
+    pub notifications_enabled: bool,
+    /// `true` if the app should start at session login.
+    pub launch_on_startup: bool,
+    /// `true` if the folder is shown in the file manager.
+    pub show_in_file_manager: bool,
+    /// `true` if a proxy is used for rclone.
+    pub proxy_enabled: bool,
+    /// Proxy URL (e.g. `socks5://127.0.0.1:1080`).
+    pub proxy_url: str,
+    /// `true` if encryption is enabled.
+    pub encryption_enabled: bool,
+    /// `true` if logging is enabled.
+    pub logging_enabled: bool,
+    /// Log level (`error`, `info`, `debug`, `trace`).
+    pub log_level: str,
+    /// `true` if log files are rotated by size.
+    pub log_rotate: bool,
+    /// Maximum size per log file (in MB) before rotating.
+    pub log_max_size_mb: u64,
+    /// Maximum number of rotated log files to keep.
+    pub log_max_files: u64,
+    /// Conflict resolution passed to `--conflict-resolve` (`newer`, etc.).
+    pub conflict_action: str,
+    /// `true` passes `--remove-empty-dirs`: removes empty directories after the sync.
+    pub remove_empty_dirs: bool,
+    /// `true` if hidden files are excluded (`.git`, `.*`).
+    pub skip_hidden: bool,
+    /// Number of concurrent transfers (rclone threads).
+    pub num_threads: u64,
+    /// Interface language (`es`, `en`).
+    pub language: str,
+    /// Width of the main window (px).
+    pub window_width: i64,
+    /// Height of the main window (px).
+    pub window_height: i64,
+    /// Timestamp of the last sync (written at runtime; has no useful default).
+    pub last_sync: str,
+    /// `true` if the last sync finished successfully.
+    pub last_sync_ok: bool,
+}
+
+/// Optional string field: absent, `null` or wrong-typed falls back to `dflt`.
+priv fn pick_str(c: std.json.Cursor, key: str, move dflt: str) -> str {
+    match try { c.opt_str(key)? } catch { std.json.Bad { .. } => .None } {
+        .Some(s) => s,
+        .None => dflt,
+    }
+}
+
+/// Optional bool field: absent, `null` or wrong-typed falls back to `dflt`.
+priv fn pick_bool(c: std.json.Cursor, key: str, move dflt: bool) -> bool {
+    match try { c.opt_bool(key)? } catch { std.json.Bad { .. } => .None } {
+        .Some(b) => b,
+        .None => dflt,
+    }
+}
+
+/// Optional u64 field: absent, `null` or wrong-typed falls back to `dflt`.
+priv fn pick_u64(c: std.json.Cursor, key: str, move dflt: u64) -> u64 {
+    match try { c.opt_u64(key)? } catch { std.json.Bad { .. } => .None } {
+        .Some(n) => n,
+        .None => dflt,
+    }
+}
+
+/// Optional i64 field: absent, `null` or wrong-typed falls back to `dflt`.
+priv fn pick_i64(c: std.json.Cursor, key: str, move dflt: i64) -> i64 {
+    match try { c.opt_i64(key)? } catch { std.json.Bad { .. } => .None } {
+        .Some(n) => n,
+        .None => dflt,
+    }
+}
+
+/// The array field `key` at `c`, or `.None` when absent, `null` or not an array.
+priv fn json_array(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    match try { c.get_field(key)? } catch { std.json.Bad { .. } => .None } {
+        .None => .None,
+        .Some(fc) => match try { std.Option.Some(fc.kind()?) } catch { std.json.Bad { .. } => .None } {
+            .None => .None,
+            .Some(k) => if k is .Array { .Some(fc) } else { .None },
+        },
+    }
+}
+
+/// String array field: absent or wrong-typed falls back to `dflt`;
+/// non-string elements are skipped.
+priv fn pick_str_vec(c: std.json.Cursor, key: str, move dflt: Vec<str>) -> Vec<str> {
+    match json_array(c, key) {
+        .None => dflt,
+        .Some(fc) => {
+            let out: Vec<str> = Vec.new()
+            let cur = fc
+            while true {
+                match try { cur.next_elem()? } catch { std.json.Bad { .. } => .None } {
+                    .None => break,
+                    .Some(el) => {
+                        match try { std.Option.Some(el.as_str()?) } catch { std.json.Bad { .. } => .None } {
+                            .Some(s) => out.push(s),
+                            .None => (),
+                        }
+                    },
+                }
+            }
+            out
+        },
+    }
+}
+
+/// `sync_pairs` array: absent or wrong-typed falls back to `dflt`; each
+/// element is read per-field with [`SyncPair`] defaults (`""`, `""`, `true`).
+priv fn pick_pairs(c: std.json.Cursor, move dflt: Vec<SyncPair>) -> Vec<SyncPair> {
+    match json_array(c, "sync_pairs") {
+        .None => dflt,
+        .Some(fc) => {
+            let out: Vec<SyncPair> = Vec.new()
+            let cur = fc
+            while true {
+                match try { cur.next_elem()? } catch { std.json.Bad { .. } => .None } {
+                    .None => break,
+                    .Some(el) => {
+                        let local_path = pick_str(el, "local_path", "")
+                        let remote_path = pick_str(el, "remote_path", "")
+                        let enabled = pick_bool(el, "enabled", true)
+                        out.push(SyncPair { local_path: local_path, remote_path: remote_path, enabled: enabled })
+                    },
+                }
+            }
+            out
+        },
+    }
+}
+
+/// The exact Rust `Config::default()`, with `sync_dir` from [`sync_dir_default`].
+pub fn config_default() -> Config needs { std.sys.Env } {
+    let excluded: Vec<str> = Vec.new()
+    excluded.push("*.tmp")
+    excluded.push("*.swp")
+    excluded.push(".DS_Store")
+    excluded.push("Thumbs.db")
+    excluded.push(r#"~$*"#)
+    excluded.push("**/node_modules/**")
+    excluded.push("**/venv/**")
+    excluded.push("**/.venv/**")
+    excluded.push("**/__pycache__/**")
+    excluded.push("**/target/**")
+    let pairs: Vec<SyncPair> = Vec.new()
+    let selected: Vec<str> = Vec.new()
+    Config {
+        sync_dir: sync_dir_default(),
+        sync_pairs: pairs,
+        sync_interval: "manual",
+        watch_changes: false,
+        paused: false,
+        bandwidth_limit: "",
+        download_limit: "",
+        upload_limit: "",
+        selected_folders: selected,
+        excluded_patterns: excluded,
+        sync_mode: "mirror",
+        notifications_enabled: true,
+        launch_on_startup: true,
+        show_in_file_manager: true,
+        proxy_enabled: false,
+        proxy_url: "",
+        encryption_enabled: false,
+        logging_enabled: true,
+        log_level: "info",
+        log_rotate: true,
+        log_max_size_mb: 10u64,
+        log_max_files: 5u64,
+        conflict_action: "newer",
+        remove_empty_dirs: false,
+        skip_hidden: true,
+        num_threads: 8u64,
+        language: "es",
+        window_width: 1000i64,
+        window_height: 700i64,
+        last_sync: "",
+        last_sync_ok: false,
+    }
+}
+
+/// Resolved configuration directory: `$GDRIVE_CONFIG_DIR` when set and
+/// non-empty, else `$HOME` joined with [`CONFIG_DIR`], else [`CONFIG_DIR`] alone.
+pub fn config_home() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("GDRIVE_CONFIG_DIR") {
+        .Some(p) => p,
+        .None => match std.sys.home_dir() {
+            .Some(h) => std.path.join(h, CONFIG_DIR),
+            .None => CONFIG_DIR,
+        },
+    }
+}
+
+/// Full path of the configuration file (`settings.json`).
+pub fn config_file() -> str needs { std.sys.Env } {
+    std.path.join(config_home(), "settings.json")
+}
+
+/// Loads the configuration from disk, applying defaults to missing or
+/// wrong-typed fields. A missing file yields [`config_default`].
+pub fn config_load() -> Config needs { std.sys.Fs, std.sys.Env } fails { GdriveError } {
+    let path = config_file()
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        config_default()
+    } else {
+        let raw = try { std.sys.Fs.read(path)? } catch { e => fail .Io(e) }
+        let c = std.json.Cursor.new(raw.view_of())
+        let d = config_default()
+        Config {
+            sync_dir: pick_str(c, "sync_dir", d.sync_dir.clone()),
+            sync_pairs: pick_pairs(c, d.sync_pairs.clone()),
+            sync_interval: pick_str(c, "sync_interval", d.sync_interval.clone()),
+            watch_changes: pick_bool(c, "watch_changes", d.watch_changes),
+            paused: pick_bool(c, "paused", d.paused),
+            bandwidth_limit: pick_str(c, "bandwidth_limit", d.bandwidth_limit.clone()),
+            download_limit: pick_str(c, "download_limit", d.download_limit.clone()),
+            upload_limit: pick_str(c, "upload_limit", d.upload_limit.clone()),
+            selected_folders: pick_str_vec(c, "selected_folders", d.selected_folders.clone()),
+            excluded_patterns: pick_str_vec(c, "excluded_patterns", d.excluded_patterns.clone()),
+            sync_mode: pick_str(c, "sync_mode", d.sync_mode.clone()),
+            notifications_enabled: pick_bool(c, "notifications_enabled", d.notifications_enabled),
+            launch_on_startup: pick_bool(c, "launch_on_startup", d.launch_on_startup),
+            show_in_file_manager: pick_bool(c, "show_in_file_manager", d.show_in_file_manager),
+            proxy_enabled: pick_bool(c, "proxy_enabled", d.proxy_enabled),
+            proxy_url: pick_str(c, "proxy_url", d.proxy_url.clone()),
+            encryption_enabled: pick_bool(c, "encryption_enabled", d.encryption_enabled),
+            logging_enabled: pick_bool(c, "logging_enabled", d.logging_enabled),
+            log_level: pick_str(c, "log_level", d.log_level.clone()),
+            log_rotate: pick_bool(c, "log_rotate", d.log_rotate),
+            log_max_size_mb: pick_u64(c, "log_max_size_mb", d.log_max_size_mb),
+            log_max_files: pick_u64(c, "log_max_files", d.log_max_files),
+            conflict_action: pick_str(c, "conflict_action", d.conflict_action.clone()),
+            remove_empty_dirs: pick_bool(c, "remove_empty_dirs", d.remove_empty_dirs),
+            skip_hidden: pick_bool(c, "skip_hidden", d.skip_hidden),
+            num_threads: pick_u64(c, "num_threads", d.num_threads),
+            language: pick_str(c, "language", d.language.clone()),
+            window_width: pick_i64(c, "window_width", d.window_width),
+            window_height: pick_i64(c, "window_height", d.window_height),
+            last_sync: pick_str(c, "last_sync", d.last_sync.clone()),
+            last_sync_ok: pick_bool(c, "last_sync_ok", d.last_sync_ok),
+        }
+    }
+}
+
+/// Loads with fallback to defaults: never fails, on any error returns
+/// [`config_default`] (100% Python-compatible behavior).
+pub fn config_load_or_default() -> Config needs { std.sys.Fs, std.sys.Env } {
+    config_load() catch {
+        GdriveError.Io(_) | GdriveError.Json(_) | GdriveError.Rclone(_) | GdriveError.SyncTimeout |
+        GdriveError.ProcessExit(_) | GdriveError.SaveConfig { .. } | GdriveError.InvalidConfig { .. } =>
+            config_default()
+    }
+}
+
+/// Saves the configuration atomically (temp file + rename), creating the
+/// configuration directory when missing.
+pub fn config_save(cfg: Config) -> () needs { std.sys.Fs, std.sys.Env } fails { GdriveError } {
+    let dir = config_home()
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail .Io(e) }
+    let path = config_file()
+    let encoded = std.json.encode(cfg)
+    let pretty = try { std.json.format_pretty(encoded)? } catch { e => fail .Json(e) }
+    let bytes = std.bytes.of_str(pretty)
+    try {
+        std.sys.Fs.write_atomic(path, bytes.view_of())?
+    } catch {
+        e => fail .SaveConfig { path: path.clone(), detail: std.sys.IoKind.message(e.kind) }
+    }
+}
+
+/// `true` if the configuration file exists.
+pub fn config_exists() -> bool needs { std.sys.Fs, std.sys.Env } {
+    try { std.sys.Fs.exists(config_file())? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Deletes the configuration file (reset to defaults); a missing file is fine.
+pub fn config_reset() -> () needs { std.sys.Fs, std.sys.Env } fails { GdriveError } {
+    let path = config_file()
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        try { std.sys.Fs.remove(path)? } catch { e => fail .Io(e) }
+    }
+}
+
+/// Python-compatible accessor for `config.get("key", default)`; `.None` for
+/// unknown keys.
+pub fn config_get_str(cfg: Config, key: str) -> Option<str> {
+    match key {
+        "sync_dir" => .Some(cfg.sync_dir.clone()),
+        "sync_interval" => .Some(cfg.sync_interval.clone()),
+        "bandwidth_limit" => .Some(cfg.bandwidth_limit.clone()),
+        "download_limit" => .Some(cfg.download_limit.clone()),
+        "upload_limit" => .Some(cfg.upload_limit.clone()),
+        "sync_mode" => .Some(cfg.sync_mode.clone()),
+        "proxy_url" => .Some(cfg.proxy_url.clone()),
+        "log_level" => .Some(cfg.log_level.clone()),
+        "conflict_action" => .Some(cfg.conflict_action.clone()),
+        "language" => .Some(cfg.language.clone()),
+        "last_sync" => .Some(cfg.last_sync.clone()),
+        _ => .None,
+    }
+}
+
+/// `get_bool("key")` for boolean flags; `.None` for unknown keys.
+pub fn config_get_bool(cfg: Config, key: str) -> Option<bool> {
+    match key {
+        "paused" => .Some(cfg.paused),
+        "notifications_enabled" => .Some(cfg.notifications_enabled),
+        "launch_on_startup" => .Some(cfg.launch_on_startup),
+        "watch_changes" => .Some(cfg.watch_changes),
+        "show_in_file_manager" => .Some(cfg.show_in_file_manager),
+        "proxy_enabled" => .Some(cfg.proxy_enabled),
+        "encryption_enabled" => .Some(cfg.encryption_enabled),
+        "logging_enabled" => .Some(cfg.logging_enabled),
+        "log_rotate" => .Some(cfg.log_rotate),
+        "remove_empty_dirs" => .Some(cfg.remove_empty_dirs),
+        "skip_hidden" => .Some(cfg.skip_hidden),
+        "last_sync_ok" => .Some(cfg.last_sync_ok),
+        _ => .None,
+    }
+}

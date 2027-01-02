@@ -1,0 +1,58 @@
+namespace gdrivebld
+
+test "error_display shows the Rust English strings" {
+    let io_err = std.sys.IoError { kind: std.sys.IoKind.NotFound, path: "/x" }
+    assert error_display(.Io(io_err)) == "io: not found"
+    assert error_display(.Rclone("boom")) == "rclone: boom"
+    assert error_display(.SyncTimeout) == "rclone went idle: sync aborted after stalling"
+    assert error_display(.ProcessExit(3)) == "subprocess exited with code 3"
+    assert error_display(.SaveConfig { path: "/tmp/x", detail: "denied" }) ==
+        "could not persist the configuration to /tmp/x: denied"
+    assert error_display(.InvalidConfig { key: "sync_interval", value: "daily" }) ==
+        "invalid configuration value for 'sync_interval': daily"
+}
+
+test "error_display covers the Json variant" {
+    let je: GdriveError = try {
+        let _ = std.json.decode<u64>("\"not-a-number\"")?
+        .SyncTimeout
+    } catch {
+        e => json_fail(e)
+    }
+    assert error_display(je) == "invalid config JSON"
+}
+
+test "error_message localizes the translatable variants" {
+    assert t("es", "error.sync_timeout") == error_message(.SyncTimeout, "es")
+    assert error_message(.SyncTimeout, "es") ==
+        "rclone sin actividad: se terminó el sync por estancamiento"
+    assert error_message(.SyncTimeout, "en") ==
+        "rclone went idle: sync aborted after stalling"
+    assert error_message(.ProcessExit(3), "es") == "subproceso salió con código 3"
+    assert error_message(.ProcessExit(3), "en") == "subprocess exited with code 3"
+    assert error_message(.SaveConfig { path: "/tmp/x", detail: "denied" }, "es") ==
+        "no se pudo persistir la configuración en /tmp/x: denied"
+    assert error_message(.InvalidConfig { key: "sync_interval", value: "daily" }, "es") ==
+        "valor de configuración inválido para 'sync_interval': daily"
+    assert error_message(.InvalidConfig { key: "sync_interval", value: "daily" }, "en") ==
+        "invalid configuration value for 'sync_interval': daily"
+}
+
+test "error_message localizes Json" {
+    let je: GdriveError = try {
+        let _ = std.json.decode<u64>("\"not-a-number\"")?
+        .SyncTimeout
+    } catch {
+        e => json_fail(e)
+    }
+    assert error_message(je, "es") == "config JSON inválido: malformed JSON"
+    assert error_message(je, "en") == "invalid config JSON: malformed JSON"
+}
+
+test "Io and Rclone details stay verbatim in both languages" {
+    let io_err = std.sys.IoError { kind: std.sys.IoKind.Denied, path: "/secret" }
+    assert error_message(.Io(io_err.clone()), "es") == "io: permission denied"
+    assert error_message(.Io(io_err), "en") == "io: permission denied"
+    assert error_message(.Rclone("boom"), "es") == "rclone: boom"
+    assert error_message(.Rclone("boom"), "en") == "rclone: boom"
+}

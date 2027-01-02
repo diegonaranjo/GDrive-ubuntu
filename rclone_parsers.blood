@@ -1,0 +1,476 @@
+namespace gdrivebld
+
+// Port of the pure string-parsing half of `native/gdrive-core/src/rclone.rs`:
+// rclone stats/speed parsing, `lsd` listing, log-line classifiers and the
+// OAuth callback URL extractor. No subprocesses, no `needs{}` — the wrappers
+// that run `rclone` land in a later task.
+
+/// Strips a leading rclone timestamp (`yyyy-mm-dd` real v1.74 format or
+/// `yyyy/mm/dd` historical) followed by `HH:MM:SS` from a log line,
+/// returning the remainder. A line without that exact prefix is returned
+/// unchanged.
+pub fn strip_timestamp(line: str) -> str {
+    let n = std.text.len(line)
+    if n < 10u64 {
+        return line.clone()
+    }
+    let b4 = std.text.byte(line, 4u64)
+    let b7 = std.text.byte(line, 7u64)
+    let date_sep = (b4 == 45u8 || b4 == 47u8) && (b7 == 45u8 || b7 == 47u8)
+    if !date_sep || !first4_digits(line) {
+        return line.clone()
+    }
+    let h = find_hms(line)
+    let .Some(i) = h else {
+        return line.clone()
+    }
+    line[i..n].clone()
+}
+
+/// Parses a numeric token ignoring punctuation suffixes (comma, `%`, etc.),
+/// e.g. `"456,"` → `456`, `"123"` → `123`. Only leading ASCII digits are
+/// taken; empty or overflowing tokens are `.None`.
+pub fn parse_num_token(tok: str) -> Option<u64> {
+    let n = std.text.len(tok)
+    let cnt = loop (i: u64 = 0u64) {
+        if i >= n {
+            break i
+        }
+        let b = std.text.byte(tok, i)
+        if b >= 48u8 && b <= 57u8 {
+            continue(i + 1u64)
+        }
+        break i
+    }
+    if cnt == 0u64 {
+        return .None
+    }
+    let digits = tok[0..cnt]
+    try { std.Option.Some(std.num.parse_u64(digits)?) } catch { e => .None }
+}
+
+/// Decimal number without thousands separators; tolerates trailing commas
+/// (`"1.5,"` → `1.5`). Only ASCII digits and dots are accepted; empty
+/// tokens and parse failures are `.None`.
+pub fn parse_decimal(tok: str) -> Option<f64> {
+    let t = loop (t: str = tok.clone()) {
+        if t.ends_with(",") {
+            continue(t[0..(std.text.len(t) - 1u64)].clone())
+        }
+        break t
+    }
+    if std.text.len(t) == 0u64 || !all_digit_or_dot(t) {
+        return .None
+    }
+    try { std.Option.Some(std.num.parse_f64(t)?) } catch { e => .None }
+}
+
+/// Converts `("1.045", "GiB,")` to bytes. An empty `unit` means bytes;
+/// trailing `,`/`)` are stripped and the unit is matched case-insensitively
+/// (`b`, `k/kb/kib`, `m/mb/mib`, `g/gb/gib`, `t/tb/tib`, `p/pb/pib`).
+pub fn size_value(num: str, unit: str) -> Option<u64> {
+    let u = loop (u: str = unit.clone()) {
+        if u.ends_with(",") {
+            continue(u[0..(std.text.len(u) - 1u64)].clone())
+        }
+        if u.ends_with(")") {
+            continue(u[0..(std.text.len(u) - 1u64)].clone())
+        }
+        break u
+    }
+    let lower = std.text.ascii_lower_str(u)
+    let mult_opt: Option<f64> = match lower {
+        "" => .Some(1.0),
+        "b" => .Some(1.0),
+        "k" => .Some(1024.0),
+        "kb" => .Some(1024.0),
+        "kib" => .Some(1024.0),
+        "m" => .Some(1024.0 * 1024.0),
+        "mb" => .Some(1024.0 * 1024.0),
+        "mib" => .Some(1024.0 * 1024.0),
+        "g" => .Some(1024.0 * 1024.0 * 1024.0),
+        "gb" => .Some(1024.0 * 1024.0 * 1024.0),
+        "gib" => .Some(1024.0 * 1024.0 * 1024.0),
+        "t" => .Some(1024.0 * 1024.0 * 1024.0 * 1024.0),
+        "tb" => .Some(1024.0 * 1024.0 * 1024.0 * 1024.0),
+        "tib" => .Some(1024.0 * 1024.0 * 1024.0 * 1024.0),
+        "p" => .Some(1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        "pb" => .Some(1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        "pib" => .Some(1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0),
+        _ => .None
+    }
+    let .Some(mult) = mult_opt else {
+        return .None
+    }
+    let d = parse_decimal(num)
+    let .Some(dv) = d else {
+        return .None
+    }
+    to_bytes(dv * mult)
+}
+
+/// Reads the `{value} [unit] / {value} [unit]` pair from a compact stats
+/// line. No need to tell it apart from `Checks: 65000 / 65000` because with
+/// `--stats-one-line` rclone emits only the bytes line (verified against
+/// real output: zero `Checks:` lines).
+pub fn size_pair(line: str) -> Option<(u64, u64)> {
+    let toks = std.text.split_whitespace(line)
+    let n = toks.len()
+    let slash = find_slash(toks)
+    let .Some(si) = slash else {
+        return .None
+    }
+    // Left: `{num} {unit} /` or `{num} /`.
+    let left: Option<u64> = if si >= 2u64 {
+        size_value(toks[si - 2u64].clone(), toks[si - 1u64].clone())
+    } else {
+        .None
+    }
+    let left2: Option<u64> = match left {
+        .Some(v) => .Some(v),
+        .None => if si >= 1u64 {
+            size_value(toks[si - 1u64].clone(), "")
+        } else {
+            .None
+        }
+    }
+    let .Some(l) = left2 else {
+        return .None
+    }
+    // Right: `/ {num} {unit}` or `/ {num}`.
+    let right: Option<u64> = if si + 2u64 < n {
+        size_value(toks[si + 1u64].clone(), toks[si + 2u64].clone())
+    } else {
+        .None
+    }
+    let right2: Option<u64> = match right {
+        .Some(v) => .Some(v),
+        .None => if si + 1u64 < n {
+            size_value(toks[si + 1u64].clone(), "")
+        } else {
+            .None
+        }
+    }
+    let .Some(r) = right2 else {
+        return .None
+    }
+    .Some((l, r))
+}
+
+/// Parses the labelled `Transferred: a / b` form: after the marker it skips
+/// whitespace/colons, then reads `num [/] num` (the slash may carry a
+/// trailing comma when there is no space).
+pub fn find_pair(cleaned: str, marker: str) -> Option<(u64, u64)> {
+    let idx = std.text.find(cleaned, marker) ?? std.u64.MAX
+    if idx == std.u64.MAX {
+        return .None
+    }
+    let rest0 = cleaned[(idx + std.text.len(marker))..std.text.len(cleaned)]
+    let rest = loop (t: str = rest0.clone()) {
+        let n = std.text.len(t)
+        if n == 0u64 {
+            break t
+        }
+        let b = std.text.byte(t, 0u64)
+        if b == 32u8 || (b >= 9u8 && b <= 13u8) || b == 58u8 {
+            continue(t[1..n].clone())
+        }
+        break t
+    }
+    let toks = std.text.split_whitespace(rest)
+    if toks.len() < 3u64 {
+        return .None
+    }
+    let a = parse_num_token(toks[0].clone())
+    let .Some(av) = a else {
+        return .None
+    }
+    let slash = toks[1].clone()
+    let slash2 = strip_one_comma(slash)
+    if slash2 != "/" {
+        return .None
+    }
+    let b = parse_num_token(toks[2].clone())
+    let .Some(bv) = b else {
+        return .None
+    }
+    .Some((av, bv))
+}
+
+/// Parses rclone's stats line and returns `(transferred, total)` in bytes.
+///
+/// Two formats, both observed in real rclone v1.74 output:
+/// - labelled (the one Python consumed): `Transferred: 123 / 456`
+/// - `--stats-one-line -v`: `2026-09-30 22:05:21 INFO  :   454.328 MiB / 1.045 GiB, 42%, 0 B/s, ETA -`
+///
+/// The second is what rclone actually produces with our flags, and it brings
+/// decimals and **different units on each side** (`MiB` vs `GiB`); that is why
+/// the value is normalized to bytes instead of reading digits only.
+pub fn parse_stats(line: str) -> Option<(u64, u64)> {
+    let cleaned = strip_timestamp(line)
+    let labelled = find_pair(cleaned, "Transferred:")
+    if labelled.is_some() {
+        return labelled
+    }
+    size_pair(cleaned)
+}
+
+/// Parses a speed, e.g. `15.2 MiB/s`, `800 kBytes/s`, `4 M/s`.
+/// Returns the full token (number + unit), e.g. `"15.2 MiB/s"`.
+pub fn parse_speed(line: str) -> Option<str> {
+    let cleaned = strip_timestamp(line)
+    let toks = std.text.split_whitespace(cleaned)
+    let n = toks.len()
+    let res = loop (i: u64 = 0u64) {
+        if i >= n {
+            break .None
+        }
+        let tok = toks[i].clone()
+        // Case 1: compact token ending in "/s", starting with a digit: "15.2MiB/s".
+        if tok.ends_with("/s") || tok.ends_with("/s,") {
+            let base = strip_one_comma(tok)
+            if std.text.len(base) > 0u64 {
+                let b0 = std.text.byte(base, 0u64)
+                if b0 >= 48u8 && b0 <= 57u8 {
+                    break .Some(base)
+                }
+            }
+        }
+        // Case 2: number followed by a "/s" unit: "15.2" "MiB/s".
+        if std.text.len(tok) > 0u64 && all_digit_or_dot(tok) && i + 1u64 < n {
+            let next = strip_one_comma(toks[i + 1u64].clone())
+            if next.ends_with("/s") {
+                break .Some("${tok} ${next}")
+            }
+        }
+        continue(i + 1u64)
+    }
+    res
+}
+
+/// Parses `rclone lsd` output, skipping the 4 fixed metadata columns
+/// (`size`, `date`, `time`, `count`) so folder names containing spaces are
+/// kept intact. Empty and too-short lines are skipped.
+pub fn parse_lsd_output(output: str) -> Vec<str> {
+    let lines = output.lines()
+    let ln = lines.len()
+    let out = loop (li: u64 = 0u64, acc: Vec<str> = Vec.new()) {
+        if li >= ln {
+            break acc
+        }
+        let src = lines.get_cloned(li) ?? ""
+        let trimmed = std.text.trim(src).clone()
+        if std.text.len(trimmed) == 0u64 {
+            continue(li + 1u64, acc)
+        }
+        let col = loop (rest: str = trimmed.clone(), k: u64 = 0u64) {
+            if k >= 4u64 {
+                break rest.clone()
+            }
+            let w = find_ws_from(rest, 0u64)
+            if w.is_none() {
+                break ""
+            }
+            let idx = w ?? 0u64
+            let nxt = trim_start_ws(rest[(idx + 1u64)..std.text.len(rest)])
+            continue(nxt, k + 1u64)
+        }
+        if std.text.len(col) > 0u64 {
+            acc.push(col)
+        }
+        continue(li + 1u64, acc)
+    }
+    out
+}
+
+/// `true` if a verbose rclone log line represents a completed file transfer
+/// or mutation (`Copied`, `Deleted`, `Moved`, `Updated`).
+pub fn is_file_action_line(line: str) -> bool {
+    line.contains(": Copied (") || line.contains(": Deleted") ||
+    line.contains(": Moved (") || line.contains(": Updated ")
+}
+
+/// `true` if an rclone log line reports an error.
+pub fn is_error_line(line: str) -> bool {
+    line.contains("ERROR :") || line.contains("ERROR:")
+}
+
+/// Detects rclone's request to rebuild the bisync baseline.
+///
+/// After a critical error bisync prints `Bisync critical error: …` and then
+/// `Bisync aborted. Must run --resync to recover.`, and it refuses to run the
+/// pair again until `--resync` is passed. The check is case-insensitive on the
+/// stable part of the message so ANSI colour codes and version changes in the
+/// surrounding text do not hide it.
+pub fn needs_resync(line: str) -> bool {
+    let l = std.text.ascii_lower_str(line)
+    l.contains("must run --resync") || l.contains("bisync critical error")
+}
+
+/// Extracts rclone's local OAuth callback URL from a line of output, if
+/// present: the callback needle up to the next whitespace byte.
+pub fn extract_oauth_url(line: str) -> Option<str> {
+    let needle = "http://127.0.0.1:53682/auth?state="
+    let idx = std.text.find(line, needle) ?? std.u64.MAX
+    if idx == std.u64.MAX {
+        return .None
+    }
+    // Rust takes `&line[idx..]`: the URL STARTS at the needle, so the scan
+    // begins at idx (not after it) and keeps the whole callback URL.
+    let start = idx
+    let n = std.text.len(line)
+    let end = loop (i: u64 = start) {
+        if i >= n {
+            break i
+        }
+        let b = std.text.byte(line, i)
+        if b == 32u8 || b == 9u8 {
+            break i
+        }
+        continue(i + 1u64)
+    }
+    if end <= start {
+        return .None
+    }
+    .Some(line[start..end].clone())
+}
+
+/// Finds `dd:dd:dd` (two digits, `:`, two digits, `:`, two digits) and
+/// returns the byte index just past it. Scans `0..len.saturating_sub(8)`
+/// exactly like the Rust original.
+priv fn find_hms(s: str) -> Option<u64> {
+    let n = std.text.len(s)
+    let limit = if n >= 8u64 { n - 8u64 } else { 0u64 }
+    let res = loop (i: u64 = 0u64) {
+        if i >= limit {
+            break .None
+        }
+        if is_hms_at(s, i) {
+            break .Some(i + 8u64)
+        }
+        continue(i + 1u64)
+    }
+    res
+}
+
+/// `true` when `s[i..i+8]` is two digits, `:`, two digits, `:`, two digits.
+/// Callers bound `i` so `i+7` stays in range.
+priv fn is_hms_at(s: str, i: u64) -> bool {
+    digit_at(s, i) && digit_at(s, i + 1u64) && std.text.byte(s, i + 2u64) == 58u8 &&
+    digit_at(s, i + 3u64) && digit_at(s, i + 4u64) && std.text.byte(s, i + 5u64) == 58u8 &&
+    digit_at(s, i + 6u64) && digit_at(s, i + 7u64)
+}
+
+/// `true` when the byte at `i` is an ASCII digit. Callers bound `i` in range.
+priv fn digit_at(s: str, i: u64) -> bool {
+    let b = std.text.byte(s, i)
+    b >= 48u8 && b <= 57u8
+}
+
+/// `true` when the first four bytes of the line are ASCII digits (the
+/// `yyyy` part of the timestamp prefix).
+priv fn first4_digits(line: str) -> bool {
+    let ok = loop (i: u64 = 0u64) {
+        if i >= 4u64 {
+            break true
+        }
+        let b = std.text.byte(line, i)
+        if b >= 48u8 && b <= 57u8 {
+            continue(i + 1u64)
+        }
+        break false
+    }
+    ok
+}
+
+/// `true` when every byte of `s` is an ASCII digit or `.`.
+priv fn all_digit_or_dot(s: str) -> bool {
+    let n = std.text.len(s)
+    let ok = loop (i: u64 = 0u64) {
+        if i >= n {
+            break true
+        }
+        let b = std.text.byte(s, i)
+        if (b >= 48u8 && b <= 57u8) || b == 46u8 {
+            continue(i + 1u64)
+        }
+        break false
+    }
+    ok
+}
+
+/// Drops one trailing `,` (rclone punctuation glue, e.g. `"456,"`, `"MiB/s,"`).
+priv fn strip_one_comma(s: str) -> str {
+    if s.ends_with(",") {
+        s[0..(std.text.len(s) - 1u64)].clone()
+    } else {
+        s.clone()
+    }
+}
+
+/// Index of the first `/` or `/," token in `toks`, or `.None`.
+priv fn find_slash(toks: Vec<str>) -> Option<u64> {
+    let n = toks.len()
+    let res = loop (i: u64 = 0u64) {
+        if i >= n {
+            break .None
+        }
+        let t = toks[i].clone()
+        if t == "/" || t == "/," {
+            break .Some(i)
+        }
+        continue(i + 1u64)
+    }
+    res
+}
+
+/// Index of the first space/tab byte at or after `from`, or `.None`.
+/// (Rust uses `char::is_whitespace`; rclone's `lsd` columns are space
+/// separated, so ASCII space/tab is exact here.)
+priv fn find_ws_from(s: str, from: u64) -> Option<u64> {
+    let n = std.text.len(s)
+    let res = loop (i: u64 = from) {
+        if i >= n {
+            break .None
+        }
+        let b = std.text.byte(s, i)
+        if b == 32u8 || b == 9u8 {
+            break .Some(i)
+        }
+        continue(i + 1u64)
+    }
+    res
+}
+
+/// Strips leading spaces and tabs ONLY. Not `.trim()`: trailing whitespace
+/// would be eaten too, and rclone names rarely end in space but be exact.
+priv fn trim_start_ws(s: str) -> str {
+    let n = std.text.len(s)
+    let r = loop (i: u64 = 0u64) {
+        if i >= n {
+            break n
+        }
+        let b = std.text.byte(s, i)
+        if b == 32u8 || b == 9u8 {
+            continue(i + 1u64)
+        }
+        break i
+    }
+    s[r..n].clone()
+}
+
+/// Rounds a byte count, rejecting NaN, infinities, negatives and anything
+/// above `u64::MAX` (as f64): `1.045 * GiB` arrives as `f64` and may overflow
+/// or be non-finite depending on rclone's output.
+priv fn to_bytes(bytes: f64) -> Option<u64> {
+    if !std.f64.is_finite(bytes) || bytes < 0.0 {
+        return .None
+    }
+    // 2^64 exactly — the f64 value `u64::MAX as f64` rounds up to — spelled
+    // without an exponent literal: 1024^6 * 16.
+    let u64_max_as_f64: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 16.0
+    if bytes > u64_max_as_f64 {
+        return .None
+    }
+    .Some(std.f64.round(bytes).to_u64())
+}

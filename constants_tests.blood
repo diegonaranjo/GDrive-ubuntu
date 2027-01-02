@@ -1,0 +1,64 @@
+namespace gdrivebld
+
+test "rclone_remote defaults to gdrive: with an empty environment" {
+    let env = std.sys.EnvMap.empty_in(.Exact)
+    provide { std.sys.Env.Fixed(move env) } {
+        assert rclone_remote() == "gdrive:"
+        assert RCLONE_REMOTE == "gdrive:"
+    }
+}
+
+test "rclone_remote honors GDRIVE_REMOTE when set and non-empty" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("GDRIVE_REMOTE", "other:")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert rclone_remote() == "other:"
+    }
+    let empty_env = std.sys.EnvMap.from_in(.Exact, [("GDRIVE_REMOTE", "")])?
+    provide { std.sys.Env.Fixed(move empty_env) } {
+        assert rclone_remote() == "gdrive:"
+    }
+}
+
+test "sync_dir_default joins HOME with GoogleDrive" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert sync_dir_default() == "/home/u/GoogleDrive"
+    }
+}
+
+test "sync_dir_default falls back without HOME" {
+    let env = std.sys.EnvMap.empty_in(.Exact)
+    provide { std.sys.Env.Fixed(move env) } {
+        assert sync_dir_default() == "GoogleDrive"
+    }
+}
+
+test "cache_dir prefers XDG_CACHE_HOME over HOME" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("XDG_CACHE_HOME", "/xdg"), ("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        assert cache_dir() == "/xdg"
+    }
+    let home_only = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move home_only) } {
+        assert cache_dir() == "/home/u/.cache"
+    }
+    let bare = std.sys.EnvMap.empty_in(.Exact)
+    provide { std.sys.Env.Fixed(move bare) } {
+        assert cache_dir() == ".cache"
+    }
+}
+
+test "bisync_cache_dir ends with rclone/bisync" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let dir: str = bisync_cache_dir()
+        assert dir == "/home/u/.cache/rclone/bisync"
+        assert dir.ends_with("rclone/bisync")
+    }
+}
+
+test "static constants mirror the Rust ones" {
+    assert APP_ID == "com.gdrive.Client"
+    assert APP_NAME == "Google Drive"
+    assert APP_VERSION == "2.1.0"
+}

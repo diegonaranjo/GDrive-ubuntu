@@ -1,0 +1,173 @@
+namespace gdrivebld
+
+// Process wrappers for `rclone`, ported from `native/gdrive-core/src/rclone.rs`.
+// Only the subprocess wrappers live here: every function shells out to `rclone`
+// through the `std.sys.Process` service and never fails the caller (Rust returns
+// `Option`/`bool`; errors collapse to `.None`/`false`). The pure string-parsing
+// half (`parse_lsd_output`, stats/speed parsing, log classifiers, the OAuth
+// callback extractor) is NOT redefined here — it lives in `rclone_parsers.blood`
+// and is reused. Out of the ported scope: the interactive sign-in flow,
+// `graphical_env`, and the `xdg-open`/`notify-send` desktop helpers — they have
+// no counterpart in this package yet.
+
+/// Strips every trailing `:` from a remote name, mirroring Rust's
+/// `trim_end_matches(':')` (e.g. `gdrive:` and `gdrive::` both become `gdrive`).
+priv fn strip_colons(s: str) -> str {
+    let n = s.clone()
+    loop (cur: str = n) {
+        if std.text.ends_with(cur, ":") {
+            cur = cur[0..(std.text.len(cur) - 1u64)].clone()
+            continue(cur)
+        }
+        break cur
+    }
+}
+
+/// Runs `rclone` with the given `args` and a wall-clock budget of
+/// `timeout_secs`, returning captured stdout only when the child exits `0` and
+/// was not killed by the timeout. Any I/O error, non-zero exit, or timeout
+/// yields `.None`; the caller is never failed. stdout is captured (never
+/// inherited by our own stdout) — the regression this protects is covered in
+/// `rclone_tests.blood`.
+priv fn run_rclone(args: Vec<str>, timeout_secs: u64) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("rclone")
+    let n = std.Vec.len(args)
+    loop (i: u64 = 0u64) {
+        if i >= n {
+            break
+        }
+        let a = args.get_cloned(i) ?? ""
+        std.sys.arg(mut cmd, a)
+        continue(i + 1u64)
+    }
+    std.sys.timeout(mut cmd, timeout_secs * 1_000_000_000u64)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => return .None }
+    match out.status {
+        std.sys.Exit.Code { code: 0 } => (),
+        _ => return .None,
+    }
+    if out.timed_out {
+        return .None
+    }
+    .Some(out.stdout)
+}
+
+/// Output of `rclone about --json` as a raw JSON string, or `.None` on error.
+/// (The Rust original parses it into `serde_json::Value`; callers that need the
+/// parsed form do that themselves — this port keeps the wrapper I/O-only.)
+pub fn rclone_about() -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let remote = rclone_remote()
+    run_rclone(["about", remote, "--json"], 10)
+}
+
+/// `true` if the remote (default `gdrive:`, trailing `:` stripped) is listed by
+/// `rclone listremotes`. A `listremotes` failure is `false`, not an error.
+pub fn rclone_remote_exists(remote: Option<str>) -> bool needs { std.sys.Process, std.sys.Env } {
+    let base = match remote {
+        .Some(r) => r,
+        .None => rclone_remote(),
+    }
+    let name = strip_colons(base)
+    match run_rclone(["listremotes"], 5) {
+        .None => false,
+        .Some(out) => {
+            let lines = out.lines()
+            let ln = lines.len()
+            loop (li: u64 = 0u64) {
+                if li >= ln {
+                    return false
+                }
+                let line = std.text.trim(lines.get_cloned(li) ?? "").clone()
+                if strip_colons(line) == name {
+                    return true
+                }
+                continue(li + 1u64)
+            }
+        },
+    }
+}
+
+/// The email of the account connected to the remote, or `.None`.
+///
+/// First tries `rclone config show` and reads a `user`/`account`/`email` line
+/// (other backends). A Google Drive remote stores no identity claim, so it then
+/// tries `rclone backend user <remote>` and reads `email`/`userEmailAddress`
+/// from the JSON. `.None` is the normal answer for Drive, not a failure — the
+/// Account page falls back to a generic label. Do not "fix" this by adding more
+/// rclone calls.
+pub fn rclone_user_email() -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let remote = rclone_remote()
+    let keys: Vec<str> = ["user", "account", "email"]
+    let kn = std.Vec.len(keys)
+    // 1) Read user/account/email from the config (other backends).
+    match run_rclone(["config", "show", remote.clone()], 5) {
+        .Some(out) => {
+            let lines = out.lines()
+            let ln = lines.len()
+            loop (li: u64 = 0u64) {
+                if li >= ln {
+                    break
+                }
+                let line = std.text.trim(lines.get_cloned(li) ?? "").clone()
+                loop (ki: u64 = 0u64) {
+                    if ki >= kn {
+                        break
+                    }
+                    let key = keys.get_cloned(ki) ?? ""
+                    let prefix = "${key} ="
+                    if std.text.starts_with(line, prefix) {
+                        let rest = std.text.trim(line[std.text.len(prefix)..std.text.len(line)]).clone()
+                        if std.text.len(rest) > 0u64 {
+                            return .Some(rest)
+                        }
+                    }
+                    continue(ki + 1u64)
+                }
+                continue(li + 1u64)
+            }
+        },
+        .None => (),
+    }
+    // 2) Google Drive: `rclone backend user <remote>` -> JSON.
+    match run_rclone(["backend", "user", remote], 10) {
+        .Some(out) => {
+            let c = std.json.Cursor.new(std.bytes.of_str(out).view_of())
+            match try { c.opt_str("email")? } catch { std.json.Bad { .. } => .None } {
+                .Some(s) => return .Some(s),
+                .None => (),
+            }
+            match try { c.opt_str("userEmailAddress")? } catch { std.json.Bad { .. } => .None } {
+                .Some(s) => .Some(s),
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+/// `true` if the remote exists and answers `rclone about` (a valid token).
+pub fn rclone_is_authorized() -> bool needs { std.sys.Process, std.sys.Env } {
+    if !rclone_remote_exists(.None) {
+        return false
+    }
+    let remote = rclone_remote()
+    run_rclone(["about", remote, "--json"], 30).is_some()
+}
+
+/// List of first-level folders (`rclone lsd <remote>`) in the order returned by
+/// rclone, preserving spaces in folder names (e.g. `Google AI Studio`). Parsing
+/// is delegated to `parse_lsd_output` (rclone_parsers.blood); an rclone failure
+/// is an empty list, not an error.
+pub fn rclone_lsd(remote: str) -> Vec<str> needs { std.sys.Process } {
+    match run_rclone(["lsd", remote.clone()], 30) {
+        .Some(out) => parse_lsd_output(out),
+        .None => Vec.new(),
+    }
+}
+
+/// Signs out: deletes the remote from the config (`rclone config delete`).
+/// `true` when rclone reports success.
+pub fn rclone_sign_out() -> bool needs { std.sys.Process, std.sys.Env } {
+    let name = strip_colons(rclone_remote())
+    run_rclone(["config", "delete", name], 10).is_some()
+}

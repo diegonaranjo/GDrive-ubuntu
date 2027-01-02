@@ -1,0 +1,189 @@
+namespace gdrivebld
+
+/// Config for the logging tests: defaults with the log knobs set explicitly.
+priv fn log_cfg(level: str, size_mb: u64) -> Config needs { std.sys.Env } {
+    let cfg = config_default()
+    cfg.log_level = level.clone()
+    cfg.log_rotate = true
+    cfg.log_max_size_mb = size_mb
+    cfg.log_max_files = 5u64
+    cfg
+}
+
+/// `std.sys.Fs.exists` that treats any I/O error as "absent".
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+test "debug log line format and padding" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed } {
+        // log_level "trace" so all four levels pass the filter and the
+        // padding/width of every tag is exercised in one file.
+        log_write(log_cfg("trace", 10u64), .Error, "Comp", "m-err", false)?
+        log_write(log_cfg("trace", 10u64), .Info, "Comp", "m-info", false)?
+        log_write(log_cfg("trace", 10u64), .Debug, "Comp", "m-dbg", false)?
+        log_write(log_cfg("trace", 10u64), .Trace, "Comp", "m-trc", false)?
+        let content = std.sys.Fs.read_text("/home/u/.config/gdrive/debug.log")?
+        assert content.contains("[ERROR] [Comp] m-err\n")
+        assert content.contains("[INFO ] [Comp] m-info\n")
+        assert content.contains("[DEBUG] [Comp] m-dbg\n")
+        assert content.contains("[TRACE] [Comp] m-trc\n")
+        assert content.ends_with("m-trc\n")
+        // Each line: "[" + 19-char ts + "] [" + 5-wide tag + "] [" + "Comp" + "] " + msg + "\n"
+        // (38 fixed bytes + msg): m-err 43, m-info 44, m-dbg 43, m-trc 43.
+        assert std.text.len(content) == 43u64 + 44u64 + 43u64 + 43u64
+    }
+}
+
+test "level filtering respects log_level" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed } {
+        let dir = "/home/u/.config/gdrive"
+        log_write(log_cfg("error", 10u64), .Error, "C", "e", false)?
+        log_write(log_cfg("error", 10u64), .Info, "C", "i-no", false)?
+        let dbg = std.sys.Fs.read_text(std.path.join(dir, "debug.log"))?
+        assert dbg.contains("[ERROR] [C] e\n")
+        assert !dbg.contains("i-no")
+        log_write(log_cfg("error", 10u64), .Info, "C", "a-act", true)?
+        let act = std.sys.Fs.read_text(std.path.join(dir, "activity.log"))?
+        assert act.ends_with(" | C | a-act\n")
+        log_write(log_cfg("error", 10u64), .Debug, "C", "d-no", false)?
+        let dbg2 = std.sys.Fs.read_text(std.path.join(dir, "debug.log"))?
+        assert !dbg2.contains("i-no")
+        assert !dbg2.contains("d-no")
+    }
+}
+
+test "logging disabled writes nothing" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed } {
+        let cfg = config_default()
+        cfg.logging_enabled = false
+        log_write(cfg, .Trace, "C", "x", true)?
+        assert !fs_exists("/home/u/.config/gdrive/debug.log")
+        assert !fs_exists("/home/u/.config/gdrive/activity.log")
+    }
+}
+
+test "activity entry is one bounded flat line" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed } {
+        let msg = ""
+        let i = 0u64
+        while i < 42u64 {
+            msg = std.text.concat(msg, "abcdefghij\n  ")
+            i += 1u64
+        }
+        let cfg = config_default()
+        cfg.log_rotate = false
+        write_activity(cfg, "Comp", msg)?
+        let content = std.sys.Fs.read_text("/home/u/.config/gdrive/activity.log")?
+        assert content.ends_with("… (texto completo en debug.log)\n")
+        assert content.contains(" | Comp | abcdefghij abcdefghij")
+        // Exactly one newline in the whole entry, and it is the final byte.
+        let nl_at = std.text.find(content, "\n") ?? 999999u64
+        assert nl_at == std.text.len(content) - 1u64
+        // No double spaces: the flattened message has single-space runs only.
+        assert !content.contains("  ")
+    }
+}
+
+test "rotate shifts and prunes at byte cap" {
+    provide { std.sys.MemFs } {
+        let dir = "/logs"
+        std.sys.Fs.make_dir_all(dir)?
+        let base = std.path.join(dir, "debug.log")
+        std.sys.Fs.write(base, b"AAAAAAAAAAA")?
+        rotate(dir, "debug.log", 10u64, 3u64)
+        assert !fs_exists(base)
+        assert std.sys.Fs.read_text(std.path.join(dir, "debug.1.log"))? == "AAAAAAAAAAA"
+        std.sys.Fs.write(base, b"BBBBBBBBBBB")?
+        rotate(dir, "debug.log", 10u64, 3u64)
+        assert std.sys.Fs.read_text(std.path.join(dir, "debug.1.log"))? == "BBBBBBBBBBB"
+        assert std.sys.Fs.read_text(std.path.join(dir, "debug.2.log"))? == "AAAAAAAAAAA"
+        std.sys.Fs.write(base, b"CCCCCCCCCCC")?
+        rotate(dir, "debug.log", 10u64, 2u64)
+        // With max_files=2 only debug.log and debug.1.log are managed: the
+        // oldest generation (debug.1.log at i+1 >= 2) is removed, and the
+        // stale debug.2.log from the earlier max-3 rotation is left alone.
+        assert std.sys.Fs.read_text(std.path.join(dir, "debug.1.log"))? == "CCCCCCCCCCC"
+        assert std.sys.Fs.read_text(std.path.join(dir, "debug.2.log"))? == "AAAAAAAAAAA"
+        assert !fs_exists(base)
+    }
+}
+
+test "rotate no-op under cap and missing file" {
+    provide { std.sys.MemFs } {
+        let dir = "/logs"
+        std.sys.Fs.make_dir_all(dir)?
+        let base = std.path.join(dir, "debug.log")
+        std.sys.Fs.write(base, b"12345")?
+        rotate(dir, "debug.log", 10u64, 3u64)
+        assert fs_exists(base)
+        assert std.sys.Fs.read_text(base)? == "12345"
+        let missing = std.path.join(dir, "activity.log")
+        rotate(dir, "activity.log", 10u64, 3u64)
+        assert !fs_exists(missing)
+    }
+}
+
+test "activity rotation happens before write" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed } {
+        let dir = "/home/u/.config/gdrive"
+        // log_max_size_mb=0 makes the cap 0 bytes, so every write rotates first.
+        write_activity(log_cfg("info", 0u64), "C", "first")?
+        write_activity(log_cfg("info", 0u64), "C", "second")?
+        let act1 = std.sys.Fs.read_text(std.path.join(dir, "activity.1.log"))?
+        assert act1.ends_with(" | C | first\n")
+        let act = std.sys.Fs.read_text(std.path.join(dir, "activity.log"))?
+        assert act.ends_with(" | C | second\n")
+    }
+}
+
+test "format_size parity" {
+    assert format_size(0i64) == "0 B"
+    assert format_size(-5i64) == "0 B"
+    assert format_size(5i64) == "5.0 B"
+    assert format_size(500i64) == "500.0 B"
+    assert format_size(1023i64) == "1023.0 B"
+    assert format_size(1024i64) == "1.0 KB"
+    assert format_size(1536i64) == "1.5 KB"
+    assert format_size(1048576i64) == "1.0 MB"
+    assert format_size(1073741824i64) == "1.0 GB"
+    assert format_size(1099511627776i64) == "1.0 TB"
+    assert format_size(1125899906842624i64) == "1.0 PB"
+}
+
+test "timestamp shapes" {
+    provide { std.sys.Clock.Fixed } {
+        let ts = timestamp_log()?
+        assert std.text.len(ts) == 19u64
+        assert std.text.decode_char(ts, 0).c >= '0'
+        assert std.text.decode_char(ts, 0).c <= '9'
+        assert std.text.decode_char(ts, 4).c == '-'
+        assert std.text.decode_char(ts, 7).c == '-'
+        assert std.text.decode_char(ts, 10).c == ' '
+        assert std.text.decode_char(ts, 13).c == ':'
+        let ta = timestamp_activity()?
+        assert std.text.len(ta) == 19u64
+        assert std.text.decode_char(ta, 2).c == '/'
+        assert std.text.decode_char(ta, 5).c == '/'
+        assert std.text.decode_char(ta, 10).c == ' '
+    }
+}
+
+test "log_write appends multiple lines in order" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed } {
+        log_write(log_cfg("info", 10u64), .Info, "C", "one", false)?
+        log_write(log_cfg("info", 10u64), .Info, "C", "two", false)?
+        let content = std.sys.Fs.read_text("/home/u/.config/gdrive/debug.log")?
+        assert content.contains("] [C] one\n")
+        assert content.ends_with("] [C] two\n")
+        let one_at = std.text.find(content, "one") ?? 999999u64
+        let two_at = std.text.find(content, "two") ?? 0u64
+        assert one_at < two_at
+    }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "gdrivebld"
+    version: "2.1.0"
+    entry: "gdrivebld.main"
+}

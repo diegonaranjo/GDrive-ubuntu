@@ -1,0 +1,667 @@
+namespace gdrivebld
+
+// Tests for the pure + FS-backed half of the sync engine (sync.blood),
+// porting the exact expectations of the Rust tests in
+// `native/gdrive-core/tests/core.rs` and `tests/multi_pair.rs`.
+// HOME=/home/u → bisync cache at /home/u/.cache/rclone/bisync and the
+// default sync_dir at /home/u/GoogleDrive.
+
+/// The prefix rclone v1.74 gives to the listings and the lock for
+/// `gdrive:` + `/home/usuario/GoogleDrive`, verified on disk.
+priv const GOLDEN_PREFIX: str = "gdrive_..home_usuario_GoogleDrive"
+
+/// Index of the first occurrence of `a` in `cmd`, or a sentinel.
+priv fn find_arg(cmd: Vec<str>, a: str) -> u64 {
+    let n = cmd.len()
+    let i = 0u64
+    while i < n {
+        if (cmd.get_cloned(i) ?? "") == a {
+            return i
+        }
+        i = i + 1u64
+    }
+    999999u64
+}
+
+/// `true` if `cmd` contains the adjacent pair `[a, b]` (Rust `windows(2)`).
+priv fn has_pair(cmd: Vec<str>, a: str, b: str) -> bool {
+    let n = cmd.len()
+    let i = 0u64
+    while i + 1u64 < n {
+        if (cmd.get_cloned(i) ?? "") == a && (cmd.get_cloned(i + 1u64) ?? "") == b {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// `std.sys.Fs.exists` treating any I/O error as "absent".
+priv fn lock_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// A neutral pair for `get_cloned` fallbacks.
+priv fn empty_pair() -> ResolvedPair {
+    ResolvedPair { remote: "", local_dir: "", is_primary: false }
+}
+
+/// `true` when `interval_seconds` yields `.None`.
+priv fn interval_is_none(iv: str) -> bool {
+    match interval_seconds(iv) {
+        .None => true,
+        _ => false,
+    }
+}
+
+/// `true` when `parse_bw_limit` yields `.None`.
+priv fn bw_is_none(s: str) -> bool {
+    match parse_bw_limit(s) {
+        .None => true,
+        _ => false,
+    }
+}
+
+/// `true` when an `Option<str>` is `.None`.
+priv fn str_opt_is_none(o: Option<str>) -> bool {
+    match o {
+        .None => true,
+        _ => false,
+    }
+}
+
+/// Writes a bisync listing (header + body) under the cache dir.
+priv fn write_lst(cache_dir: str, prefix: str, side: str, body: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(cache_dir)?
+    let path = std.path.join(cache_dir, "${prefix}.${side}.lst")
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(body).view_of())?
+}
+
+/// A seeded listing body: the header rclone always writes plus one entry.
+priv const SEEDED_BODY: str = "# bisync listing v1 from gdrive:\nhome_usuario/a.txt\n"
+
+/// A header-only listing body: the corrupt state an aborted run leaves.
+priv const HEADER_ONLY_BODY: str = "# bisync listing v1 from gdrive:\n"
+
+test "normalize remote path handles bare and prefixed subpaths" {
+    assert normalize_remote_path("gdrive:", "Photos") == "gdrive:Photos"
+    assert normalize_remote_path("gdrive:", "/Photos/") == "gdrive:Photos"
+    assert normalize_remote_path("gdrive:", "gdrive:Music") == "gdrive:Music"
+    assert normalize_remote_path("gdrive:", "gdrive:/Music/") == "gdrive:Music"
+    assert normalize_remote_path("gdrive:", "gdrive:") == "gdrive:"
+    assert normalize_remote_path("gdrive:Root", "Sub") == "gdrive:Root/Sub"
+}
+
+test "sibling excludes child subpaths from parent" {
+    let remotes: Vec<str> = Vec.new()
+    remotes.push("gdrive:")
+    remotes.push("gdrive:Music")
+    remotes.push("gdrive:Photos")
+    remotes.push("other:Archive")
+    let ex = sibling_excludes("gdrive:", remotes.clone())
+    assert ex.len() == 2u64
+    assert (ex.get_cloned(0u64) ?? "") == "/Music/**"
+    assert (ex.get_cloned(1u64) ?? "") == "/Photos/**"
+    assert sibling_excludes("gdrive:Music", remotes.clone()).len() == 0u64
+    assert sibling_excludes("other:Archive", remotes.clone()).len() == 0u64
+}
+
+test "sibling excludes handles nested parent and child" {
+    let remotes: Vec<str> = Vec.new()
+    remotes.push("gdrive:Media")
+    remotes.push("gdrive:Media/Photos")
+    remotes.push("gdrive:Media2")
+    let ex = sibling_excludes("gdrive:Media", remotes.clone())
+    assert ex.len() == 1u64
+    assert (ex.get_cloned(0u64) ?? "") == "/Photos/**"
+}
+
+test "effective pairs skips disabled and incomplete entries" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let cfg = config_default()
+        cfg.sync_dir = "/tmp/primary"
+        cfg.sync_pairs.push(SyncPair { local_path: "/tmp/music", remote_path: "Music", enabled: true })
+        cfg.sync_pairs.push(SyncPair { local_path: "/tmp/disabled", remote_path: "Disabled", enabled: false })
+        cfg.sync_pairs.push(SyncPair { local_path: "", remote_path: "EmptyLocal", enabled: true })
+        let pairs = effective_pairs(cfg)
+        assert pairs.len() == 2u64
+        let p0 = pairs.get_cloned(0u64) ?? empty_pair()
+        assert p0.is_primary
+        assert p0.local_dir == "/tmp/primary"
+        let p1 = pairs.get_cloned(1u64) ?? empty_pair()
+        assert !p1.is_primary
+        assert p1.local_dir == "/tmp/music"
+        assert p1.remote == "gdrive:Music"
+    }
+}
+
+test "bisync prefix matches real rclone file names" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let cfg = config_default()
+        cfg.sync_dir = "/home/usuario/GoogleDrive"
+        assert bisync_prefix_for("gdrive:", "/home/usuario/GoogleDrive") == GOLDEN_PREFIX
+        assert bisync_prefix_for("gdrive:Photos", "/data/Photos") == "gdrive_Photos..data_Photos"
+        assert sanitize_side(":local:/tmp/bp3") == "_local__tmp_bp3"
+        let lp = lock_path_for(cfg, "gdrive:", "/home/usuario/GoogleDrive")
+        assert lp == "/home/u/.cache/rclone/bisync/${GOLDEN_PREFIX}.lck"
+    }
+}
+
+test "prefix trims separators like rclone" {
+    assert bisync_prefix_for("gdrive:", "/home/usuario/GoogleDrive/") == GOLDEN_PREFIX
+    assert bisync_prefix_for("gdrive:", "/a/b/c") == "gdrive_..a_b_c"
+}
+
+test "prefix changes with sync_dir" {
+    assert bisync_prefix_for("gdrive:", "/a/b") != bisync_prefix_for("gdrive:", "/x/y/z")
+}
+
+test "bwlimit single strictest flag" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let cfg = config_default()
+        cfg.bandwidth_limit = "1M"
+        cfg.upload_limit = "500k"
+        assert (bwlimit_arg(cfg) ?? "none") == "500k"
+        // Nothing configured: no flag at all.
+        assert str_opt_is_none(bwlimit_arg(config_default()))
+        // A bare number is KiB/s, so 1000 is stricter than 1M.
+        let c2 = config_default()
+        c2.bandwidth_limit = "1000"
+        c2.upload_limit = "1M"
+        assert (bwlimit_arg(c2) ?? "none") == "1000"
+        // Unparsable value alone: passed through so rclone fails loudly.
+        let c3 = config_default()
+        c3.bandwidth_limit = "rapido"
+        assert (bwlimit_arg(c3) ?? "none") == "rapido"
+    }
+}
+
+test "conflict action maps to conflict resolve" {
+    assert conflict_resolution("older") == "older"
+    assert conflict_resolution("larger") == "larger"
+    assert conflict_resolution("path2") == "path2"
+    assert conflict_resolution("none") == "none"
+    assert conflict_resolution("path1") == "path1"
+    assert conflict_resolution("newer") == "newer"
+    assert conflict_resolution("smaller") == "smaller"
+    // Unknown or empty values (e.g. the historical "rename") fall back.
+    assert conflict_resolution("rename") == "newer"
+    assert conflict_resolution("") == "newer"
+}
+
+test "parse bw limit units" {
+    assert (parse_bw_limit("500k") ?? 0u64) == 512000u64
+    assert (parse_bw_limit("1M") ?? 0u64) == 1048576u64
+    // A bare number is KiB/s according to rclone.
+    assert (parse_bw_limit("1000") ?? 0u64) == 1024000u64
+    assert (parse_bw_limit("1G") ?? 0u64) == 1073741824u64
+    assert bw_is_none("abc")
+    assert bw_is_none("")
+    assert bw_is_none("1x")
+}
+
+test "interval seconds" {
+    assert (interval_seconds("5min") ?? 0u64) == 300u64
+    assert (interval_seconds("15min") ?? 0u64) == 900u64
+    assert (interval_seconds("30min") ?? 0u64) == 1800u64
+    assert (interval_seconds("1hr") ?? 0u64) == 3600u64
+    assert interval_is_none("manual")
+    assert interval_is_none("")
+    assert interval_is_none("2min")
+}
+
+test "seeded sync never resyncs" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        let dir = "/home/u/.cache/rclone/bisync"
+        write_lst(dir, GOLDEN_PREFIX, "path1", SEEDED_BODY)?
+        write_lst(dir, GOLDEN_PREFIX, "path2", SEEDED_BODY)?
+        let cfg = config_default()
+        cfg.sync_dir = "/home/usuario/GoogleDrive"
+        assert has_list_files(cfg)
+        let cmd = build_cmd(cfg)
+        assert !cmd.contains("--resync")
+    }
+}
+
+test "header only listing is not a baseline" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        let dir = "/home/u/.cache/rclone/bisync"
+        write_lst(dir, GOLDEN_PREFIX, "path1", HEADER_ONLY_BODY)?
+        write_lst(dir, GOLDEN_PREFIX, "path2", HEADER_ONLY_BODY)?
+        let cfg = config_default()
+        cfg.sync_dir = "/home/usuario/GoogleDrive"
+        assert !has_list_files(cfg)
+        let cmd = build_cmd(cfg)
+        assert cmd.contains("--resync")
+    }
+}
+
+test "first run uses resync" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        let cfg = config_default()
+        let cmd = build_cmd(cfg)
+        assert cmd.contains("--resync")
+        // Plain `--resync` = `--resync-mode path1` = the remote wins. Forbidden.
+        let i = find_arg(cmd, "--resync")
+        assert (cmd.get_cloned(i + 1u64) ?? "") == "--resync-mode"
+        assert (cmd.get_cloned(i + 2u64) ?? "") == "newer"
+        // The forced path emits the same safe resync right after `--resync`.
+        let pair = ResolvedPair { remote: "gdrive:", local_dir: "/home/u/GoogleDrive", is_primary: true }
+        let remotes: Vec<str> = Vec.new()
+        remotes.push("gdrive:")
+        let forced = build_cmd_for_pair_resync(cfg, pair, remotes, true)
+        let j = find_arg(forced, "--resync")
+        assert (forced.get_cloned(j + 1u64) ?? "") == "--resync-mode"
+        assert (forced.get_cloned(j + 2u64) ?? "") == "newer"
+    }
+}
+
+test "build cmd never passes metadata" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        let cmd = build_cmd(config_default())
+        assert !cmd.contains("--metadata")
+    }
+}
+
+test "build cmd verbose stats recover resilient upload limit" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        let cmd = build_cmd(config_default())
+        assert cmd.contains("-v")
+        assert cmd.contains("--stats-one-line")
+        assert cmd.contains("--stats=2s")
+        assert cmd.contains("--recover")
+        assert cmd.contains("--resilient")
+        assert cmd.contains("--drive-stop-on-upload-limit")
+        assert cmd.contains("--fast-list")
+    }
+}
+
+test "build cmd applies threads clamp" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        // Default num_threads is 8.
+        let cmd = build_cmd(config_default())
+        assert has_pair(cmd, "--transfers", "8")
+        let c2 = config_default()
+        c2.num_threads = 200u64
+        assert has_pair(build_cmd(c2), "--transfers", "64")
+        let c3 = config_default()
+        c3.num_threads = 0u64
+        assert has_pair(build_cmd(c3), "--transfers", "1")
+    }
+}
+
+test "build cmd applies excludes hidden proxy empty dirs" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        // Proxy disabled by default: no `--proxy` flag.
+        let cmd0 = build_cmd(config_default())
+        assert !cmd0.contains("--proxy")
+        let cfg = config_default()
+        let pats: Vec<str> = Vec.new()
+        pats.push("*.tmp")
+        cfg.excluded_patterns = pats
+        cfg.skip_hidden = true
+        cfg.proxy_enabled = true
+        cfg.proxy_url = "socks5://127.0.0.1:1080"
+        cfg.remove_empty_dirs = true
+        let cmd = build_cmd(cfg)
+        assert has_pair(cmd, "--exclude", "*.tmp")
+        assert has_pair(cmd, "--exclude", ".*")
+        assert has_pair(cmd, "--proxy", "socks5://127.0.0.1:1080")
+        assert cmd.contains("--remove-empty-dirs")
+    }
+}
+
+test "sync mode includes" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        // `mirror` (default) syncs the whole tree: no `--include`.
+        assert !build_cmd(config_default()).contains("--include")
+        // `selective` restricts the sync to the selected folders.
+        let cfg = config_default()
+        cfg.sync_mode = "selective"
+        cfg.selected_folders.push("Docs")
+        cfg.selected_folders.push("Images/")
+        let cmd = build_cmd(cfg)
+        assert has_pair(cmd, "--include", "Docs/**")
+        assert has_pair(cmd, "--include", "Images/**")
+        // Selective with no folders: nothing to include.
+        let c2 = config_default()
+        c2.sync_mode = "selective"
+        assert !build_cmd(c2).contains("--include")
+        // Legacy `stream` behaves like `mirror`.
+        let c3 = config_default()
+        c3.sync_mode = "stream"
+        assert !build_cmd(c3).contains("--include")
+    }
+}
+
+test "selective includes only on primary" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        let cfg = config_default()
+        cfg.sync_mode = "selective"
+        cfg.selected_folders.push("Docs")
+        let pair = ResolvedPair { remote: "gdrive:", local_dir: "/home/u/GoogleDrive", is_primary: false }
+        let cmd = build_cmd_for_pair(cfg, pair)
+        assert !cmd.contains("--include")
+    }
+}
+
+test "clear orphan lock removes dead pid" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed } {
+        let dir = "/home/u/.cache/rclone/bisync"
+        let lock = std.path.join(dir, "${GOLDEN_PREFIX}.lck")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all("/proc/4242")?
+        std.sys.Fs.write_atomic(lock, std.bytes.of_str(r#"{"Session":"x","PID":4242,"TimeRenewed":"2026-09-30T12:00:00+0000"}"#).view_of())?
+        std.sys.Fs.write_atomic("/proc/4242/comm", std.bytes.of_str("bash\n").view_of())?
+        let cfg = config_default()
+        cfg.sync_dir = "/home/usuario/GoogleDrive"
+        clear_orphan_lock_for(cfg, "gdrive:", "/home/usuario/GoogleDrive")
+        assert !lock_file_exists(lock)
+    }
+}
+
+test "clear orphan lock keeps live lock" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed } {
+        let dir = "/home/u/.cache/rclone/bisync"
+        let lock = std.path.join(dir, "${GOLDEN_PREFIX}.lck")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all("/proc/4242")?
+        std.sys.Fs.write_atomic(lock, std.bytes.of_str(r#"{"PID":4242}"#).view_of())?
+        std.sys.Fs.write_atomic("/proc/4242/comm", std.bytes.of_str("rclone\n").view_of())?
+        let cfg = config_default()
+        cfg.sync_dir = "/home/usuario/GoogleDrive"
+        clear_orphan_lock_for(cfg, "gdrive:", "/home/usuario/GoogleDrive")
+        assert lock_file_exists(lock)
+    }
+}
+
+test "clear orphan lock keeps unreadable lock" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed } {
+        let dir = "/home/u/.cache/rclone/bisync"
+        let lock = std.path.join(dir, "${GOLDEN_PREFIX}.lck")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(lock, std.bytes.of_str("no es json").view_of())?
+        let cfg = config_default()
+        cfg.sync_dir = "/home/usuario/GoogleDrive"
+        clear_orphan_lock_for(cfg, "gdrive:", "/home/usuario/GoogleDrive")
+        assert lock_file_exists(lock)
+    }
+}
+
+test "clear orphan lock keeps pidless lock" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed } {
+        let dir = "/home/u/.cache/rclone/bisync"
+        let lock = std.path.join(dir, "${GOLDEN_PREFIX}.lck")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(lock, std.bytes.of_str(r#"{"other":1}"#).view_of())?
+        let cfg = config_default()
+        cfg.sync_dir = "/home/usuario/GoogleDrive"
+        clear_orphan_lock_for(cfg, "gdrive:", "/home/usuario/GoogleDrive")
+        assert lock_file_exists(lock)
+    }
+}
+
+test "has list files requires both sides seeded" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        let dir = "/home/u/.cache/rclone/bisync"
+        let prefix = "gdrive_..home_u_GoogleDrive"
+        let cfg = config_default()
+        // Only path1 seeded: not a baseline.
+        write_lst(dir, prefix, "path1", SEEDED_BODY)?
+        assert !has_list_files(cfg)
+        // Both sides seeded: a baseline.
+        write_lst(dir, prefix, "path2", SEEDED_BODY)?
+        assert has_list_files(cfg)
+        // A header-only path2 is the corrupt aborted-run state: not a baseline.
+        write_lst(dir, prefix, "path2", HEADER_ONLY_BODY)?
+        assert !has_list_files(cfg)
+    }
+}
+
+test "status strings" {
+    assert status_str(.Idle) == "idle"
+    assert status_str(.Syncing) == "syncing"
+    assert status_str(.Paused) == "paused"
+    assert status_str(.Error) == "error"
+}
+// ---------------------------------------------------------------------------
+// Tests for the Process RUNNER half (run_pair_once / run_pair / run_all).
+// `std.sys.Process` is replaced by fake layers that script canned
+// `std.sys.Output`s and branch on `cmd.args` (stateless, the rclone_tests.blood
+// pattern). rclone writes logs and `--stats` to stderr and leaves stdout
+// empty; the fixtures replicate that contract.
+// ---------------------------------------------------------------------------
+
+/// Clean bisync stderr fixture: one Copied line + one `--stats-one-line`
+/// stats line (512 MiB / 2 GiB at 12.3 MiB/s).
+priv const CLEAN_STDERR: str = "2026-09-30 22:05:21 INFO  : big.bin: Copied (new)\n2026-09-30 22:05:23 INFO  :   512 MiB / 2 GiB, 25%, 12.3 MiB/s, ETA 10s\n"
+
+/// Failed bisync stderr fixture: a Copied line then an ERROR line.
+priv const FAIL_STDERR: str = "2026-09-30 22:05:21 INFO  : a.txt: Copied (new)\n2026-09-30 22:05:23 ERROR : photo.jpg: Failed to copy\n"
+
+/// Bisync abort asking for the baseline rebuild.
+priv const ABORT_STDERR: str = "2026-09-30 22:05:20 ERROR : critical\nBisync aborted. Must run --resync to recover.\n"
+
+/// Builds a successful (exit 0) captured output with the clean fixture.
+priv fn clean_out() -> std.sys.Output {
+    std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: "".clone(), stderr: CLEAN_STDERR.clone() }
+}
+
+/// Builds the failed (exit 1) output with the FAIL_STDERR fixture.
+priv fn error_out() -> std.sys.Output {
+    std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "".clone(), stderr: FAIL_STDERR.clone() }
+}
+
+/// Neutral SyncEvent for `get_cloned` fallbacks.
+priv fn empty_event() -> SyncEvent {
+    SyncEvent { line: "", transferred: 0u64, total: 0u64, speed: .None }
+}
+
+/// First event whose line contains `needle`, or `.None`.
+priv fn find_event(events: Vec<SyncEvent>, needle: str) -> Option<SyncEvent> {
+    let n = events.len()
+    let i = 0u64
+    while i < n {
+        let ev = events.get_cloned(i) ?? empty_event()
+        if ev.line.contains(needle) {
+            return .Some(ev)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Any bisync succeeds with the clean fixture.
+pub layer FakeBisyncClean: std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        clean_out()
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/x" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// Bisync WITHOUT `--resync` aborts asking for the baseline rebuild; WITH
+/// `--resync` the run succeeds (stateless: branches on `cmd.args`).
+pub layer FakeBisyncAbortThenResync: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.args.contains("--resync") {
+            clean_out()
+        } else {
+            std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "".clone(), stderr: ABORT_STDERR.clone() }
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/x" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// Every bisync fails with the ERROR fixture.
+pub layer FakeBisyncError: std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        error_out()
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/x" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// The `gdrive:Photos` pair fails; every other pair succeeds.
+pub layer FakeBisyncPhotosFail: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.args.contains("gdrive:Photos") {
+            error_out()
+        } else {
+            clean_out()
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/x" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "run pair reports progress events" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, FakeBisyncClean } {
+        let cfg = config_default()
+        cfg.sync_dir = "/home/u/GoogleDrive"
+        let pair = ResolvedPair { remote: "gdrive:", local_dir: "/home/u/GoogleDrive", is_primary: true }
+        let remotes: Vec<str> = ["gdrive:"]
+        let run = run_pair(cfg, pair, remotes)?
+        assert run.outcome.ok
+        assert run.events.len() == 2u64
+        // The stats line parses into BYTES (the Rust test's contract).
+        let stats_ok = match find_event(run.events, "12.3 MiB/s") {
+            .Some(ev) => ev.transferred == 512u64 * 1024u64 * 1024u64 && ev.total == 2u64 * 1024u64 * 1024u64 * 1024u64 && ev.speed == .Some("12.3 MiB/s"),
+            .None => false,
+        }
+        assert stats_ok
+        // The Copied line carries no speed.
+        let copied_speed_none = match find_event(run.events, "Copied (new)") {
+            .Some(ev) => str_opt_is_none(ev.speed),
+            .None => false,
+        }
+        assert copied_speed_none
+    }
+}
+
+test "run pair failure detail from stderr tail" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, FakeBisyncError } {
+        let cfg = config_default()
+        cfg.sync_dir = "/home/u/GoogleDrive"
+        cfg.language = "es"
+        let pair = ResolvedPair { remote: "gdrive:", local_dir: "/home/u/GoogleDrive", is_primary: true }
+        let remotes: Vec<str> = ["gdrive:"]
+        let run = run_pair(cfg, pair, remotes)?
+        assert !run.outcome.ok
+        let prefix = t("es", "sync_manager.failed")
+        assert std.text.starts_with(run.outcome.message, prefix)
+        assert run.outcome.message.contains("Failed to copy")
+    }
+}
+
+test "run pair retries once with forced resync" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, FakeBisyncAbortThenResync } {
+        // Seed the baseline so the FIRST attempt carries no `--resync` (the
+        // Rust test seeds the listings too: with no baseline the gate adds
+        // `--resync` to the first attempt and the layer would answer it with
+        // success, never exercising the retry). The first attempt then aborts
+        // asking for --resync and the engine must retry exactly once, forced;
+        // only the `--resync` branch of the layer returns success.
+        let dir = "/home/u/.cache/rclone/bisync"
+        let prefix = "gdrive_..home_u_GoogleDrive"
+        write_lst(dir, prefix, "path1", SEEDED_BODY)?
+        write_lst(dir, prefix, "path2", SEEDED_BODY)?
+        let cfg = config_default()
+        cfg.sync_dir = "/home/u/GoogleDrive"
+        let pair = ResolvedPair { remote: "gdrive:", local_dir: "/home/u/GoogleDrive", is_primary: true }
+        let remotes: Vec<str> = ["gdrive:"]
+        let run = run_pair(cfg, pair, remotes)?
+        assert run.outcome.ok
+        assert !run.needs_resync
+        // The retried run succeeded with the clean fixture (2 events).
+        assert run.events.len() == 2u64
+    }
+}
+
+test "run all aggregates multiple pairs" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, FakeBisyncClean } {
+        let cfg = config_default()
+        cfg.sync_dir = "/home/u/GoogleDrive"
+        cfg.language = "es"
+        cfg.sync_pairs.push(SyncPair { local_path: "/home/u/Photos", remote_path: "gdrive:Photos", enabled: true })
+        let run = run_all(cfg.clone())?
+        assert run.outcome.ok
+        assert run.outcome.message == t("es", "sync_manager.completed")
+        // Both pairs ran: 2 fixture lines each with identical stderr, so the
+        // count is the cross-pair proof (the Copied line is present twice).
+        assert run.events.len() == 4u64
+        assert find_event(run.events, "Copied (new)").is_some()
+        // Sibling exclusion: the primary pair's args carry --exclude
+        // /Photos/** (the same derivation run_all used for all_remotes).
+        let remotes: Vec<str> = ["gdrive:", "gdrive:Photos"]
+        let primary = ResolvedPair { remote: "gdrive:", local_dir: "/home/u/GoogleDrive", is_primary: true }
+        let cmd = build_cmd_for_pair_resync(cfg, primary, remotes, false)
+        assert has_pair(cmd, "--exclude", "/Photos/**")
+    }
+}
+
+test "run all reports per pair failure" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, FakeBisyncPhotosFail } {
+        let cfg = config_default()
+        cfg.sync_dir = "/home/u/GoogleDrive"
+        cfg.language = "es"
+        cfg.sync_pairs.push(SyncPair { local_path: "/home/u/Photos", remote_path: "gdrive:Photos", enabled: true })
+        let run = run_all(cfg)?
+        assert !run.outcome.ok
+        assert run.outcome.message.contains("gdrive:Photos")
+        assert run.outcome.message.contains("Failed to copy")
+        // The OK pair's events are still present, and the failed pair's run
+        // completed (with an error outcome): 2 fixture lines per pair.
+        assert run.events.len() == 4u64
+        assert find_event(run.events, "Copied (new)").is_some()
+    }
+}
+
+test "run all single pair passthrough" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Clock.Fixed, FakeBisyncClean } {
+        let cfg = config_default()
+        cfg.sync_dir = "/home/u/GoogleDrive"
+        cfg.language = "es"
+        let run = run_all(cfg)?
+        assert run.outcome.ok
+        assert run.outcome.message == t("es", "sync_manager.completed")
+        // Same as run_pair: the single pair's 2 events, no aggregation.
+        assert run.events.len() == 2u64
+    }
+}

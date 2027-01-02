@@ -1,0 +1,82 @@
+namespace gdrivebld
+
+// CLI entry point, ported from `native/gdrive-core/src/main.rs`: a minimal
+// headless CLI over the `rclone` wrappers in `rclone.blood`. The Rust original
+// prints fixed English strings (it never loads the config, so there is no
+// localization here) and returns an `ExitCode`; this port returns the exit
+// code as `u8`. Subcommands: about/storage, authorized, email, version;
+// anything else (including no args) prints usage to stderr and exits 1.
+
+/// The usage line printed to stderr for a missing or unknown subcommand,
+/// mirroring the `eprintln!` in `main.rs`.
+pub fn cli_usage() -> str {
+    "usage: gdrive-core <about|authorized|email|version>\nversion: ${APP_VERSION}"
+}
+
+/// Writes `s` plus a trailing newline to stdout (Rust's `println!("{}", s)`).
+priv fn out_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${s}\n").view_of())?
+}
+
+/// `about`/`storage`: pretty-prints `rclone about --json` on stdout; any
+/// parse trouble degrades to `{}` (Rust's `unwrap_or_else(|_| "{}")`).
+/// Exit 1 with a stderr message when storage info cannot be read.
+priv fn cmd_about() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    match rclone_about() {
+        .Some(json) => {
+            let pretty = try { std.json.format_pretty(json)? } catch { std.json.Bad { .. } => "{}" }
+            out_line(pretty)?
+            0
+        },
+        .None => {
+            std.sys.Stdio.eprintln("could not read storage information")
+            1
+        },
+    }
+}
+
+/// `authorized`: prints `true`/`false`, exit 0 always.
+priv fn cmd_authorized() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let flag = if rclone_is_authorized() { "true" } else { "false" }
+    out_line(flag)?
+    0
+}
+
+/// `email`: prints the connected account's email, exit 1 when unreadable.
+priv fn cmd_email() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    match rclone_user_email() {
+        .Some(e) => {
+            out_line(e)?
+            0
+        },
+        .None => {
+            std.sys.Stdio.eprintln("could not read the account email")
+            1
+        },
+    }
+}
+
+/// `version`: prints `gdrive-core <version>`, exit 0.
+priv fn cmd_version() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    out_line("gdrive-core ${APP_VERSION}")?
+    0
+}
+
+/// The program entry: dispatch on the first argument; anything else (including
+/// no args) prints usage to stderr and exits 1, mirroring `main.rs`.
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let cmd: str = if a.len() > 0u64 { a.get_cloned(0) ?? "" } else { "" }
+        match cmd {
+            "about" | "storage" => cmd_about()?,
+            "authorized" => cmd_authorized()?,
+            "email" => cmd_email()?,
+            "version" => cmd_version()?,
+            _ => {
+                std.sys.Stdio.eprintln(cli_usage())
+                1
+            },
+        }
+    }
+}

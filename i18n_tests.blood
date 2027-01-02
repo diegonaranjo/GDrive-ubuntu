@@ -1,0 +1,74 @@
+namespace gdrivebld
+
+/// The authoritative key list shared by both catalogs.
+priv fn all_catalog_keys() -> Vec<str> {
+    [
+        "status.idle", "status.syncing", "status.paused", "status.error",
+        "sync_manager.starting", "sync_manager.recovering", "sync_manager.completed",
+        "sync_manager.failed", "sync_manager.paused", "sync_manager.resumed",
+        "sync.finished_ok", "sync.finished_error",
+        "account.storage_used", "account.no_limit", "account.no_storage_info",
+        "account.not_signed_in", "account.google_drive_account",
+        "error.serde", "error.sync_timeout", "error.process_exit",
+        "error.save_config", "error.invalid_config",
+        "log.sync.no_stderr", "log.sync.no_transfers", "log.sync.orphan_lock_removed",
+        "log.sync.lock_unreadable",
+        "log.daemon.sync_dir_missing", "log.daemon.watcher_start_failed",
+        "log.daemon.watching", "log.watcher.dir_missing", "log.watcher.create_failed",
+        "tray.idle", "tray.syncing", "tray.paused", "tray.error",
+        "tray.session_started", "tray.settings", "tray.sync_now", "tray.pause",
+        "tray.resume", "tray.open_folder", "tray.open_browser", "tray.manage_account",
+        "tray.sign_in", "tray.sign_out", "tray.quit",
+        "tray.notify_sync_started", "tray.notify_opening_browser",
+        "tray.notify_signin_ok", "tray.notify_signin_fail",
+        "tray.notify_signout_ok", "tray.notify_signout_fail",
+        "tray.sync_paused", "tray.sync_resumed",
+    ]
+}
+
+test "catalog parity" {
+    for key in all_catalog_keys() {
+        assert t("es", key) != key
+        assert t("en", key) != key
+    }
+    assert catalog_keys("es") == catalog_keys("en")
+    assert catalog_keys("es").len() == all_catalog_keys().len()
+}
+
+test "es en lookup" {
+    assert t("es", "status.idle") == "Listo"
+    assert t("en", "status.idle") == "Ready"
+    assert t("es", "tray.quit") == "Salir"
+    assert t("en", "tray.quit") == "Quit"
+}
+
+test "unknown language falls back to spanish" {
+    assert t("fr", "status.idle") == "Listo"
+    assert t("de", "tray.quit") == "Salir"
+}
+
+test "t_args substitutes positional" {
+    assert t_args("es", "error.process_exit", ["3"]) == "subproceso salió con código 3"
+    assert t_args("en", "error.process_exit", ["7"]) == "subprocess exited with code 7"
+    assert t_args("en", "error.save_config", ["/tmp/x", "denied"]) ==
+        "could not persist the configuration to /tmp/x: denied"
+}
+
+test "t_kv substitutes named tokens" {
+    assert t_kv("es", "account.storage_used", [("used", "10 MB"), ("total", "15 GB")]) ==
+        "10 MB de 15 GB usados"
+    assert t_kv("en", "account.storage_used", [("used", "10 MB"), ("total", "15 GB")]) ==
+        "10 MB of 15 GB used"
+}
+
+test "missing key returns the key itself" {
+    assert t("es", "no.such.key") == "no.such.key"
+    assert t("en", "no.such.key") == "no.such.key"
+}
+
+test "available languages lists es and en" {
+    let langs: Vec<(str, str)> = available_languages()
+    assert langs.len() == 2u64
+    assert langs[0].0 == "es" && langs[0].1 == "Español"
+    assert langs[1].0 == "en" && langs[1].1 == "English"
+}

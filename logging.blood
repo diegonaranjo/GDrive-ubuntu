@@ -1,0 +1,233 @@
+namespace gdrivebld
+
+// Port of `native/gdrive-core/src/logging.rs`: severity levels, local-time
+// timestamps, size-based log rotation, the `debug.log` writer and the
+// bounded single-line `activity.log` writer.
+
+/// Severity level of a log message, ordered from least to most detail
+/// (Error < Info < Debug < Trace, matching the Rust enum discriminants).
+pub enum Level {
+    /// Error (the highest priority).
+    Error,
+    /// Information about normal operation.
+    Info,
+    /// Debugging detail.
+    Debug,
+    /// Exhaustive trace.
+    Trace,
+}
+
+/// Numeric rank of a level (Error 0, Info 1, Debug 2, Trace 3), making the
+/// Rust enum ordering explicit for comparisons.
+pub fn level_rank(l: Level) -> u64 {
+    match l {
+        .Error => 0u64,
+        .Info => 1u64,
+        .Debug => 2u64,
+        .Trace => 3u64,
+    }
+}
+
+/// Parses a level from a string with an Info fallback (Rust `Level::parse`).
+pub fn level_parse(s: str) -> Level {
+    match s {
+        "error" => .Error,
+        "debug" => .Debug,
+        "trace" => .Trace,
+        _ => .Info,
+    }
+}
+
+/// Lowercase name of a level, as written by the Rust `level_name`.
+pub fn level_name(l: Level) -> str {
+    match l {
+        .Error => "error",
+        .Info => "info",
+        .Debug => "debug",
+        .Trace => "trace",
+    }
+}
+
+/// Longest single activity entry kept: the full text always goes to
+/// `debug.log`, and one legacy sync run once put a 23 MB multi-line rclone
+/// dump into `activity.log`, which the Activity page then read whole.
+pub const ACTIVITY_MESSAGE_MAX_CHARS: u64 = 400
+
+/// Log directory: the configuration home ([`config_home`]).
+pub fn log_dir() -> str needs { std.sys.Env } {
+    config_home()
+}
+
+/// Uppercase tag for the log line, padded to width 5 with trailing spaces,
+/// exactly like Rust's `{:5}` on `level_name(level).to_uppercase()`
+/// ("ERROR", "INFO ", "DEBUG", "TRACE").
+priv fn level_tag(level: Level) -> str {
+    match level_name(level) {
+        "error" => "ERROR",
+        "info" => "INFO ",
+        "debug" => "DEBUG",
+        _ => "TRACE",
+    }
+}
+
+/// `%Y-%m-%d %H:%M:%S` in the machine's local time, matching what the Python
+/// side writes and the timestamps rclone prints in the lines this file embeds.
+pub fn timestamp_log() -> str needs { std.sys.Clock } fails { GdriveError } {
+    let ns = std.time.wall_ns()
+    let ts = std.time.Timestamp { ns: ns }
+    let dt = try { std.time.local(ts)? } catch { e => fail .Io(e) }
+    std.time.format_civil(dt, "%Y-%m-%d %H:%M:%S")
+}
+
+/// `%d/%m/%Y %H:%M:%S` — the flat layout activity.log has always used.
+pub fn timestamp_activity() -> str needs { std.sys.Clock } fails { GdriveError } {
+    let ns = std.time.wall_ns()
+    let ts = std.time.Timestamp { ns: ns }
+    let dt = try { std.time.local(ts)? } catch { e => fail .Io(e) }
+    std.time.format_civil(dt, "%d/%m/%Y %H:%M:%S")
+}
+
+/// Shifts `base` → `base.1.log` → … once `base` exceeds `max_bytes`, keeping
+/// at most `max_files` generations. Used for both logs, and parameterized in
+/// bytes so a test can exercise it without writing a megabyte. All filesystem
+/// errors are ignored, matching the Rust `let _ =` on remove/rename.
+pub fn rotate(dir: str, base: str, max_bytes: u64, max_files: u64) -> () needs { std.sys.Fs } {
+    let logf = std.path.join(dir, base)
+    let stat_opt = try { std.Option.Some(std.sys.Fs.stat(logf)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(meta) = stat_opt else { return }
+    if meta.len <= max_bytes {
+        return
+    }
+    let stem = std.text.strip_suffix(base, ".log") ?? base
+    let i = max_files
+    while i > 0u64 {
+        let j = i - 1u64
+        let src_name = if j == 0u64 {
+            base.clone()
+        } else {
+            "${stem}.${j}.log"
+        }
+        let src = std.path.join(dir, src_name)
+        let ex: bool = try { std.sys.Fs.exists(src)? } catch { std.sys.IoError { .. } => false }
+        if ex {
+            let k = j + 1u64
+            let dst = std.path.join(dir, "${stem}.${k}.log")
+            if k >= max_files {
+                let _ = try { std.sys.Fs.remove(src)? } catch { std.sys.IoError { .. } => () }
+            } else {
+                let _ = try { std.sys.Fs.rename(src, dst)? } catch { std.sys.IoError { .. } => () }
+            }
+        }
+        i = i - 1u64
+    }
+}
+
+/// Appends one line to `path`, creating the file when missing. Deviation from
+/// the Rust original (which opens with `create(true).append(true)`): Blood's
+/// `std.sys.Fs` has no append open, so the existing bytes are read and the
+/// combined content written atomically. Read and write errors are ignored,
+/// matching the Rust `if let Ok` plus `let _ = write_all`.
+pub fn append_line(path: str, line: str) -> () needs { std.sys.Fs } {
+    let old: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => Vec.new() }
+    old.push_str(line)
+    let _ = try { std.sys.Fs.write_atomic(path, old.view_of())? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Appends ONE line to `activity.log` in `dd/MM/yyyy HH:mm:ss | comp | msg`
+/// form. Embedded newlines are flattened and the message is capped, so an
+/// entry can never grow past one line no matter what rclone printed. Unlike
+/// the Rust original (which cannot fail), a timestamp failure propagates as
+/// [`GdriveError`].
+pub fn write_activity(cfg: Config, component: str, message: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { GdriveError } {
+    let dir = log_dir()
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+    // Rotate before writing, like debug.log: rotating after would leave no
+    // activity.log at all until the next event.
+    if cfg.log_rotate {
+        let keep = std.num.max(cfg.log_max_files, 1u64)
+        rotate(dir, "activity.log", cfg.log_max_size_mb * 1024u64 * 1024u64, keep)
+    }
+    let words = std.text.split_whitespace(message)
+    let flat = std.text.join(words, " ")
+    let ts = timestamp_activity()?
+    let line = if std.text.char_count(flat) > ACTIVITY_MESSAGE_MAX_CHARS {
+        // Byte offset just past the 400th character: decoding stops before
+        // walking off the end, so the slice never cuts a character in two.
+        let boundary = loop (at: u64 = 0u64, n: u64 = 0u64) {
+            if n == ACTIVITY_MESSAGE_MAX_CHARS {
+                break at
+            }
+            let d = std.text.decode_char(flat, at)
+            continue(at + d.len, n + 1u64)
+        }
+        "${ts} | ${component} | ${flat[0..boundary]}… (texto completo en debug.log)\n"
+    } else {
+        "${ts} | ${component} | ${flat}\n"
+    }
+    append_line(std.path.join(dir, "activity.log"), line)
+}
+
+/// Writes a line to `debug.log` and, optionally, to `activity.log`. Filters
+/// by level according to `config.log_level` (a message above the minimum is
+/// only kept when it is also going to the activity log).
+pub fn log_write(cfg: Config, level: Level, component: str, message: str, also_activity: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { GdriveError } {
+    if !cfg.logging_enabled {
+        return
+    }
+    let min = level_parse(cfg.log_level)
+    if level_rank(level) > level_rank(min) && !also_activity {
+        return
+    }
+    let ts = timestamp_log()?
+    let line = "[${ts}] [${level_tag(level)}] [${component}] ${message}\n"
+    let dir = log_dir()
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => () }
+    if cfg.log_rotate {
+        let keep = std.num.max(cfg.log_max_files, 1u64)
+        rotate(dir, "debug.log", cfg.log_max_size_mb * 1024u64 * 1024u64, keep)
+    }
+    append_line(std.path.join(dir, "debug.log"), line)
+    if also_activity {
+        write_activity(cfg, component, message)?
+    }
+}
+
+/// Formats a size as one decimal place ("1.5 KB"): divisor 1024 with SI-like
+/// labels, keeping the historical convention from the Rust original despite
+/// it being formally binary. One decimal is produced by scaling by 10 and
+/// rounding to the nearest integer (truncation would drift from Rust's
+/// `{:.1}` on values like 1.55).
+pub fn format_size(b: i64) -> str {
+    if b <= 0 {
+        return "0 B"
+    }
+    let units: Vec<str> = Vec.new()
+    units.push("B")
+    units.push("KB")
+    units.push("MB")
+    units.push("GB")
+    units.push("TB")
+    let state = loop (v: f64 = b.to_f64(), idx: u64 = 0u64) {
+        if v < 1024.0 || idx >= 5u64 {
+            break (v, idx)
+        }
+        continue(v / 1024.0, idx + 1u64)
+    }
+    let v = state.0
+    let idx = state.1
+    if idx >= 5u64 {
+        one_decimal(v, "PB")
+    } else {
+        one_decimal(v, units[idx])
+    }
+}
+
+/// One decimal place of a non-negative value, like Rust's `{:.1}`: the scaled
+/// value is rounded to the nearest integer, then split into whole/tenth.
+priv fn one_decimal(v: f64, unit: str) -> str {
+    let scaled = std.f64.round(v * 10.0)
+    let tenths = scaled.to_i64()
+    let whole = tenths / 10i64
+    let tenth = tenths % 10i64
+    "${whole}.${tenth} ${unit}"
+}

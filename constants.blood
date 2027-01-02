@@ -1,0 +1,41 @@
+namespace gdrivebld
+
+/// D-Bus application id shared by daemon and UI.
+pub const APP_ID: str = "com.gdrive.Client"
+
+/// Human-readable application name.
+pub const APP_NAME: str = "Google Drive"
+
+/// Application version, mirroring the Cargo/DEB version.
+pub const APP_VERSION: str = "2.1.0"
+
+/// Default rclone remote name for Google Drive.
+pub const RCLONE_REMOTE: str = "gdrive:"
+
+/// The rclone remote to use: `$GDRIVE_REMOTE` when set and non-empty, else the default.
+pub fn rclone_remote() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("GDRIVE_REMOTE") ?? RCLONE_REMOTE
+}
+
+/// Default sync folder: `$HOME/GoogleDrive`, or bare `GoogleDrive` without HOME.
+pub fn sync_dir_default() -> str needs { std.sys.Env } {
+    match std.sys.home_dir() {
+        Option.Some(h) => if h.len > 0u64 { std.path.join(h, "GoogleDrive") } else { "GoogleDrive" },
+        Option.None => "GoogleDrive",
+    }
+}
+
+/// Cache directory: `$XDG_CACHE_HOME` when non-empty, else `$HOME/.cache`, else `.cache`.
+pub fn cache_dir() -> str needs { std.sys.Env } {
+    let xdg: Option<str> = std.sys.Env.var_non_empty("XDG_CACHE_HOME")
+    if xdg.is_some() { return xdg ?? "" }
+    match std.sys.home_dir() {
+        Option.Some(h) => if h.len > 0u64 { std.path.join(h, ".cache") } else { ".cache" },
+        Option.None => ".cache",
+    }
+}
+
+/// Directory where the bisync state cache lives: `<cache_dir>/rclone/bisync`.
+pub fn bisync_cache_dir() -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(cache_dir(), "rclone"), "bisync")
+}

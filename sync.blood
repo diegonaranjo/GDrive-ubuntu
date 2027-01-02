@@ -1,0 +1,983 @@
+namespace gdrivebld
+
+// Port of `native/gdrive-core/src/sync.rs` (pure + filesystem-backed half):
+// command building, path math and bisync locks. The Process runner
+// (`run_pair_once`/`run_pair`/`run_all`, i.e. the Rust `SyncEngine::run*`
+// methods) lands in a later task; the Rust `SyncEngine` methods map to free
+// functions taking `cfg: Config` here.
+
+/// State of the synchronization engine.
+pub enum SyncStatus {
+    /// No synchronization in progress.
+    Idle,
+    /// Synchronization in progress.
+    Syncing,
+    /// Synchronization paused by the user.
+    Paused,
+    /// The last synchronization failed.
+    Error,
+}
+
+/// Textual (stable) representation of the state, used by D-Bus and logs.
+pub fn status_str(s: SyncStatus) -> str {
+    match s {
+        .Idle => "idle",
+        .Syncing => "syncing",
+        .Paused => "paused",
+        .Error => "error",
+    }
+}
+
+/// A resolved synchronization pair ready for `rclone bisync`.
+@derive(std.Json)
+pub struct ResolvedPair {
+    /// Normalized rclone remote path (e.g. `gdrive:` or `gdrive:Photos`).
+    pub remote: str,
+    /// Local directory path.
+    pub local_dir: str,
+    /// `true` for the primary `sync_dir` pair, `false` for extra `sync_pairs`.
+    pub is_primary: bool,
+}
+
+/// Result of a completed synchronization.
+pub struct SyncOutcome {
+    /// `true` if the synchronization finished successfully.
+    pub ok: bool,
+    /// Descriptive message (for logs and the UI).
+    pub message: str,
+    /// Bytes transferred (best-effort, from rclone's stats).
+    pub transferred: u64,
+    /// Total expected bytes (best-effort).
+    pub total: u64,
+}
+
+/// Trims every leading and trailing `/` character (Rust `trim_matches('/')`).
+priv fn trim_slashes_both(s: str) -> str {
+    let n = std.text.len(s)
+    let start = loop (i: u64 = 0u64) {
+        if i >= n {
+            break i
+        }
+        if std.text.byte(s, i) == 47u8 {
+            continue(i + 1u64)
+        }
+        break i
+    }
+    let end = loop (i: u64 = n) {
+        if i == 0u64 {
+            break 0u64
+        }
+        if std.text.byte(s, i - 1u64) == 47u8 {
+            continue(i - 1u64)
+        }
+        break i
+    }
+    if end <= start {
+        "".clone()
+    } else {
+        s[start..end].clone()
+    }
+}
+
+/// Trims every trailing `/` character (Rust `trim_end_matches('/')`).
+priv fn trim_slashes_end(s: str) -> str {
+    let n = std.text.len(s)
+    let end = loop (i: u64 = n) {
+        if i == 0u64 {
+            break 0u64
+        }
+        if std.text.byte(s, i - 1u64) == 47u8 {
+            continue(i - 1u64)
+        }
+        break i
+    }
+    s[0..end].clone()
+}
+
+/// Normalizes a user-supplied remote path against `base_remote` (e.g. `gdrive:`).
+///
+/// Accepts bare subpaths (`"Photos"`, `"/Photos/"`) as well as explicit
+/// remote-prefixed paths (`"gdrive:Photos"`, `"gdrive:/Photos/"`).
+pub fn normalize_remote_path(base_remote: str, raw: str) -> str {
+    let trimmed = std.text.trim(raw).clone()
+    let at: Option<u64> = match try { std.Option.Some(std.text.find(trimmed, ":")?) } catch { std.NotFound { .. } => .None } {
+        .Some(i) => .Some(i),
+        .None => .None,
+    }
+    match at {
+        .Some(i) => {
+            let prefix = trimmed[0..i].clone()
+            let sub = trim_slashes_both(trimmed[(i + 1u64)..std.text.len(trimmed)].clone())
+            if std.text.len(sub) == 0u64 {
+                "${prefix}:"
+            } else {
+                "${prefix}:${sub}"
+            }
+        },
+        .None => {
+            let bt = std.text.trim(base_remote).clone()
+            let base_colon: Option<u64> = match try { std.Option.Some(std.text.find(bt, ":")?) } catch { std.NotFound { .. } => .None } {
+                .Some(i) => .Some(i),
+                .None => .None,
+            }
+            let base_prefix = match base_colon {
+                .Some(i) => bt[0..i].clone(),
+                .None => bt.clone(),
+            }
+            let base_rest = match base_colon {
+                .Some(i) => bt[(i + 1u64)..std.text.len(bt)].clone(),
+                .None => "".clone(),
+            }
+            let base_sub = trim_slashes_both(base_rest)
+            let sub = trim_slashes_both(trimmed)
+            if std.text.len(base_sub) == 0u64 {
+                if std.text.len(sub) == 0u64 {
+                    "${base_prefix}:"
+                } else {
+                    "${base_prefix}:${sub}"
+                }
+            } else if std.text.len(sub) == 0u64 {
+                "${base_prefix}:${base_sub}"
+            } else {
+                "${base_prefix}:${base_sub}/${sub}"
+            }
+        },
+    }
+}
+
+/// Computes anchored `--exclude` patterns for any sibling remote path that is a
+/// strict descendant of `pair_remote` on the same rclone remote.
+///
+/// For example, if `pair_remote` is `"gdrive:"` and `all_remotes` contains
+/// `"gdrive:Photos"` and `"gdrive:Music"`, this returns
+/// `["/Photos/**", "/Music/**"]`.
+pub fn sibling_excludes(pair_remote: str, all_remotes: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let pa: Option<u64> = match try { std.Option.Some(std.text.find(pair_remote, ":")?) } catch { std.NotFound { .. } => .None } {
+        .Some(i) => .Some(i),
+        .None => .None,
+    }
+    let .Some(ci) = pa else {
+        return out
+    }
+    let base_a = pair_remote[0..ci].clone()
+    let sub_a = trim_slashes_both(pair_remote[(ci + 1u64)..std.text.len(pair_remote)].clone())
+    let ln = all_remotes.len()
+    let i = 0u64
+    while i < ln {
+        let other = all_remotes.get_cloned(i) ?? ""
+        let ob: Option<u64> = match try { std.Option.Some(std.text.find(other, ":")?) } catch { std.NotFound { .. } => .None } {
+            .Some(x) => .Some(x),
+            .None => .None,
+        }
+        let .Some(oi) = ob else {
+            i = i + 1u64
+            continue
+        }
+        let base_b = other[0..oi].clone()
+        if base_b != base_a {
+            i = i + 1u64
+            continue
+        }
+        let sub_b = trim_slashes_both(other[(oi + 1u64)..std.text.len(other)].clone())
+        if std.text.len(sub_b) == 0u64 || sub_b == sub_a {
+            i = i + 1u64
+            continue
+        }
+        let rel: Option<str> = if std.text.len(sub_a) == 0u64 {
+            .Some(sub_b)
+        } else if std.text.starts_with(sub_b, "${sub_a}/") {
+            .Some(sub_b[(std.text.len(sub_a) + 1u64)..std.text.len(sub_b)].clone())
+        } else {
+            .None
+        }
+        let .Some(rel) = rel else {
+            i = i + 1u64
+            continue
+        }
+        let pattern = "/${rel}/**"
+        if !out.contains(pattern) {
+            out.push(pattern)
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Sanitizes a `remote:path` token for the bisync listing names, the way
+/// rclone does: trims the leading `/` of an absolute path and the trailing `/`
+/// of a remote root, and turns `:` and `/` into `_`.
+///
+/// Cases verified against rclone v1.74:
+/// - `gdrive:` → `gdrive_`
+/// - `/home/usuario/GoogleDrive` → `home_usuario_GoogleDrive`
+/// - `:local:/tmp/bp3` → `_local__tmp_bp3`
+pub fn sanitize_side(token: str) -> str {
+    let t = trim_slashes_end(token)
+    let t2 = if std.text.starts_with(t, "/") {
+        t[1..std.text.len(t)].clone()
+    } else {
+        t
+    }
+    let n = std.text.len(t2)
+    loop (i: u64 = 0u64, start: u64 = 0u64, acc: str = "") {
+        if i >= n {
+            if start < n {
+                break "${acc}${t2[start..n].clone()}"
+            }
+            break acc
+        }
+        let b = std.text.byte(t2, i)
+        if b == 58u8 || b == 47u8 {
+            let piece = if start < i { t2[start..i].clone() } else { "" }
+            continue(i + 1u64, i + 1u64, "${acc}${piece}_")
+        }
+        continue(i + 1u64, start, acc)
+    }
+}
+
+/// Prefix with which rclone bisync names its listings and its lock for an
+/// arbitrary `(remote, local_dir)` pair: `{side1}..{side2}`, each side
+/// sanitized the way rclone does. Verified against rclone v1.74:
+/// `gdrive:` + `/home/usuario/GoogleDrive` →
+/// `gdrive_..home_usuario_GoogleDrive`.
+pub fn bisync_prefix_for(remote: str, local_dir: str) -> str {
+    "${sanitize_side(remote)}..${sanitize_side(local_dir)}"
+}
+
+/// Repeat interval in seconds derived from `sync_interval`.
+pub fn interval_seconds(iv: str) -> Option<u64> {
+    match iv {
+        "5min" => .Some(300u64),
+        "15min" => .Some(900u64),
+        "30min" => .Some(1800u64),
+        "1hr" => .Some(3600u64),
+        _ => .None,
+    }
+}
+
+/// Converts a bandwidth limit (`"500k"`, `"1M"`, `"10M"`, `"1G"`, or a bare
+/// number that rclone interprets as KiB/s) into bytes per second. `None` if
+/// the value is not recognizable.
+pub fn parse_bw_limit(s: str) -> Option<u64> {
+    let t = std.text.trim(s).clone()
+    let n = std.text.len(t)
+    let cnt = loop (i: u64 = 0u64) {
+        if i >= n {
+            break i
+        }
+        let b = std.text.byte(t, i)
+        if (b >= 48u8 && b <= 57u8) || b == 46u8 {
+            continue(i + 1u64)
+        }
+        break i
+    }
+    if cnt == 0u64 {
+        return .None
+    }
+    let numericos = t[0..cnt].clone()
+    let valor_opt: Option<f64> = match try { std.Option.Some(std.num.parse_f64(numericos)?) } catch { e => .None } {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+    let .Some(valor) = valor_opt else {
+        return .None
+    }
+    let sufijo = std.text.ascii_lower_str(std.text.trim(t[cnt..n].clone()).clone())
+    let factor: Option<f64> = match sufijo {
+        "" => .Some(1024.0),
+        "b" => .Some(1.0),
+        "k" => .Some(1024.0),
+        "kb" => .Some(1024.0),
+        "kib" => .Some(1024.0),
+        "m" => .Some(1048576.0),
+        "mb" => .Some(1048576.0),
+        "mib" => .Some(1048576.0),
+        "g" => .Some(1073741824.0),
+        "gb" => .Some(1073741824.0),
+        "gib" => .Some(1073741824.0),
+        "t" => .Some(1099511627776.0),
+        "tb" => .Some(1099511627776.0),
+        "tib" => .Some(1099511627776.0),
+        "p" => .Some(1125899906842624.0),
+        "pb" => .Some(1125899906842624.0),
+        "pib" => .Some(1125899906842624.0),
+        _ => .None,
+    }
+    let .Some(f) = factor else {
+        return .None
+    }
+    let bps = valor * f
+    if !std.f64.is_finite(bps) || bps < 0.0 {
+        return .None
+    }
+    // 2^64 exactly — the f64 value `u64::MAX as f64` rounds up to — spelled
+    // without an exponent literal: 1024^6 * 16 (same guard as rclone_parsers).
+    let u64_max_as_f64: f64 = 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 1024.0 * 16.0
+    if bps > u64_max_as_f64 {
+        return .None
+    }
+    .Some(std.f64.round(bps).to_u64())
+}
+
+/// Conflict resolution passed to `--conflict-resolve`.
+///
+/// The `conflict_action` setting shipped with the historical value
+/// `"rename"`, which bisync does not understand, so any unrecognized value
+/// falls back to `newer`: the most recently modified copy wins and the
+/// loser is renamed (`--conflict-loser num`), not deleted.
+pub fn conflict_resolution(action: str) -> str {
+    match action {
+        "none" => "none",
+        "path1" => "path1",
+        "path2" => "path2",
+        "newer" => "newer",
+        "older" => "older",
+        "larger" => "larger",
+        "smaller" => "smaller",
+        _ => "newer",
+    }
+}
+
+/// `--include` globs derived from the active `sync_mode`.
+///
+/// - `mirror` (default): full two-way synchronization; adds no filters.
+/// - `selective`: restricts the synchronization to `selected_folders`; each
+///   folder generates an `--include` `folder/**`.
+/// - `stream`: behaves like `mirror` (no `rclone mount` backend exists).
+pub fn selective_includes(cfg: Config) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if cfg.sync_mode != "selective" {
+        return out
+    }
+    let n = cfg.selected_folders.len()
+    let i = 0u64
+    while i < n {
+        let folder = cfg.selected_folders.get_cloned(i) ?? ""
+        let f = trim_slashes_end(std.text.trim(folder).clone())
+        if std.text.len(f) > 0u64 {
+            out.push("${f}/**")
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Resolved sync folder (default `$HOME/GoogleDrive`).
+pub fn sync_dir_of(cfg: Config) -> str needs { std.sys.Env } {
+    if std.text.len(cfg.sync_dir) > 0u64 {
+        cfg.sync_dir.clone()
+    } else {
+        sync_dir_default()
+    }
+}
+
+/// Returns all active synchronization pairs: the primary `sync_dir` pair
+/// followed by every enabled, non-empty entry in `config.sync_pairs`.
+pub fn effective_pairs(cfg: Config) -> Vec<ResolvedPair> needs { std.sys.Env } {
+    let base = rclone_remote()
+    let out: Vec<ResolvedPair> = Vec.new()
+    out.push(ResolvedPair {
+        remote: normalize_remote_path(base.clone(), base),
+        local_dir: sync_dir_of(cfg),
+        is_primary: true,
+    })
+    let pn = cfg.sync_pairs.len()
+    let i = 0u64
+    while i < pn {
+        let p = cfg.sync_pairs.get_cloned(i) ?? SyncPair { local_path: "", remote_path: "", enabled: true }
+        let local = std.text.trim(p.local_path).clone()
+        let remote = std.text.trim(p.remote_path).clone()
+        if p.enabled && std.text.len(local) > 0u64 && std.text.len(remote) > 0u64 {
+            out.push(ResolvedPair {
+                remote: normalize_remote_path(base.clone(), remote),
+                local_dir: local,
+                is_primary: false,
+            })
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Builds ONE single `--bwlimit` from the configured limits.
+///
+/// rclone v1.74 does not understand directional syntax: `--bwlimit u:1M`
+/// and `--bwlimit d:500k` both return `invalid argument` (measured), and
+/// repeating the flag makes only the last one count (measured:
+/// `--bwlimit 1M --bwlimit 2M` caps at 2 MB/s). The **strictest** of the
+/// requested values is applied, so no configured cap is exceeded. If there
+/// are values but none parse, the first one is passed as is: a visible
+/// rclone error is better than syncing silently without a limit.
+pub fn bwlimit_arg(cfg: Config) -> Option<str> {
+    let bw = std.text.trim(cfg.bandwidth_limit).clone()
+    let dl = std.text.trim(cfg.download_limit).clone()
+    let ul = std.text.trim(cfg.upload_limit).clone()
+    let pedidos: Vec<str> = Vec.new()
+    if std.text.len(bw) > 0u64 {
+        pedidos.push(bw)
+    }
+    if std.text.len(dl) > 0u64 {
+        pedidos.push(dl)
+    }
+    if std.text.len(ul) > 0u64 {
+        pedidos.push(ul)
+    }
+    let first: Option<str> = pedidos.get_cloned(0u64)
+    let mejor_bytes: Option<u64> = .None
+    let mejor_val: Option<str> = .None
+    for v in pedidos {
+        match parse_bw_limit(v.clone()) {
+            .None => (),
+            .Some(bytes) => {
+                let mas_estricto = match mejor_bytes {
+                    .None => true,
+                    .Some(actual) => bytes < actual,
+                }
+                if mas_estricto {
+                    mejor_bytes = .Some(bytes)
+                    mejor_val = .Some(v.clone())
+                }
+            },
+        }
+    }
+    match mejor_val {
+        .Some(v) => .Some(v),
+        .None => first,
+    }
+}
+
+/// `true` if `path` is a bisync listing with at least one real entry (the
+/// first line is always the `# bisync listing v1 from ...` header).
+pub fn seeded_list(path: str) -> bool needs { std.sys.Fs } {
+    let content_opt: Option<str> = match try { std.Option.Some(std.sys.Fs.read_text(path)?) } catch { e => .None } {
+        .Some(c) => .Some(c),
+        .None => .None,
+    }
+    let .Some(content) = content_opt else {
+        return false
+    }
+    let lines = content.lines()
+    if lines.len() == 0u64 {
+        return false
+    }
+    let line0 = lines.get_cloned(0u64) ?? ""
+    if !std.text.starts_with(line0, "# bisync") {
+        return false
+    }
+    if lines.len() < 2u64 {
+        return false
+    }
+    let line1 = std.text.trim(lines.get_cloned(1u64) ?? "").clone()
+    std.text.len(line1) > 0u64
+}
+
+/// `true` if a **usable** bisync baseline exists for `(remote, local_dir)`.
+///
+/// Having the files there is not enough: a listing aborted halfway leaves
+/// a `.lst` with only the header line, and treating it as a baseline is
+/// what made bisync declare every file a conflict and demand a `--resync`.
+/// At least one real entry per side is required.
+pub fn has_list_files_for(cfg: Config, remote: str, local_dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let prefix = bisync_prefix_for(remote, local_dir)
+    let dir = bisync_cache_dir()
+    seeded_list(std.path.join(dir, "${prefix}.path1.lst")) && seeded_list(std.path.join(dir, "${prefix}.path2.lst"))
+}
+
+/// `true` if a **usable** bisync baseline exists for the primary pair.
+pub fn has_list_files(cfg: Config) -> bool needs { std.sys.Fs, std.sys.Env } {
+    has_list_files_for(cfg, rclone_remote(), sync_dir_of(cfg))
+}
+
+/// Path of the bisync lock file for `(remote, local_dir)`.
+pub fn lock_path_for(cfg: Config, remote: str, local_dir: str) -> str needs { std.sys.Env } {
+    let prefix = bisync_prefix_for(remote, local_dir)
+    std.path.join(bisync_cache_dir(), "${prefix}.lck")
+}
+
+/// Removes the lock (orphaned lock) for `(remote, local_dir)` if the
+/// process that created it is gone.
+///
+/// rclone does **not** self-resolve an abandoned lock: it refuses to sync
+/// and warns that the file must be deleted by hand, so without this an
+/// interrupted sync would block the daemon forever. The PID is read from
+/// the lock itself instead of using `pgrep -f` because it is exact:
+/// deleting the lock of a live session would allow two concurrent bisync
+/// runs on the same pair, and that corrupts the listings.
+pub fn clear_orphan_lock_for(cfg: Config, remote: str, local_dir: str) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let lock = lock_path_for(cfg.clone(), remote, local_dir)
+    let raw_opt: Option<str> = match try { std.Option.Some(std.sys.Fs.read_text(lock.clone())?) } catch { e => .None } {
+        .Some(c) => .Some(c),
+        .None => .None,
+    }
+    let .Some(raw) = raw_opt else {
+        return
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw).view_of())
+    let pid_num: Option<u64> = match try { c.opt_u64("PID")? } catch { std.json.Bad { .. } => .None } {
+        .Some(n) => .Some(n),
+        .None => .None,
+    }
+    let pid_str: Option<str> = match try { c.opt_str("PID")? } catch { std.json.Bad { .. } => .None } {
+        .Some(s) => .Some(s),
+        .None => .None,
+    }
+    let pid: Option<u64> = match pid_num {
+        .Some(n) => .Some(n),
+        .None => match pid_str {
+            .Some(s) => match try { std.Option.Some(std.num.parse_u64(s)?) } catch { e => .None } {
+                .Some(n) => .Some(n),
+                .None => .None,
+            },
+            .None => .None,
+        },
+    }
+    let .Some(pid) = pid else {
+        // Unreadable lock: not deleted blindly. rclone will reject the run
+        // and its message will say which file to remove.
+        let args: Vec<str> = Vec.new()
+        args.push(lock.clone())
+        let msg = t_args(cfg.language.clone(), "log.sync.lock_unreadable", args)
+        let _ = try { log_write(cfg.clone(), .Error, "Sync", msg, true)? } catch {
+            GdriveError.Io(_) | GdriveError.Json(_) | GdriveError.Rclone(_) | GdriveError.SyncTimeout |
+            GdriveError.ProcessExit(_) | GdriveError.SaveConfig { .. } | GdriveError.InvalidConfig { .. } => ()
+        }
+        return
+    }
+    // The executable (`/proc/<pid>/comm`) is checked too, so a PID reassigned
+    // to another process is not mistaken for the bisync session that left the
+    // lock: in that case the lock is kept (fail safe).
+    let comm_path = "/proc/${pid}/comm"
+    let comm_opt: Option<str> = match try { std.Option.Some(std.sys.Fs.read_text(comm_path)?) } catch { e => .None } {
+        .Some(x) => .Some(x),
+        .None => .None,
+    }
+    let comm_alive = match comm_opt {
+        .None => false,
+        .Some(x) => std.text.trim(x).clone() == "rclone",
+    }
+    if comm_alive {
+        return
+    }
+    let _ = try { std.sys.Fs.remove(lock.clone())? } catch { std.sys.IoError { .. } => () }
+    let args: Vec<str> = Vec.new()
+    args.push(lock)
+    let msg = t_args(cfg.language.clone(), "log.sync.orphan_lock_removed", args)
+    let _ = try { log_write(cfg, .Info, "Sync", msg, true)? } catch {
+        GdriveError.Io(_) | GdriveError.Json(_) | GdriveError.Rclone(_) | GdriveError.SyncTimeout |
+        GdriveError.ProcessExit(_) | GdriveError.SaveConfig { .. } | GdriveError.InvalidConfig { .. } => ()
+    }
+}
+
+/// Builds the `rclone bisync` command for a specific [`ResolvedPair`], with
+/// an explicit resync override.
+///
+/// `force_resync` exists because bisync's baseline can break after a
+/// critical error (Drive's 124-byte property limit, an abuse-flagged file,
+/// a killed run). In that state bisync refuses to run until `--resync`, and
+/// since listings *do* exist, the normal `has_list_files_for` gate would
+/// never add it: the pair failed forever (observed from 06/11 to 08/12).
+pub fn build_cmd_for_pair_resync(cfg: Config, pair: ResolvedPair, all_remotes: Vec<str>, force_resync: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let cmd: Vec<str> = Vec.new()
+    cmd.push("rclone")
+    cmd.push("bisync")
+    cmd.push(pair.remote.clone())
+    cmd.push(pair.local_dir.clone())
+
+    // Seed the listings only the first time for this pair. Careful: bare
+    // `--resync` is equivalent to `--resync-mode path1`, and Path1 is the
+    // remote, so an implicit resync replaces the local files with the ones
+    // from Drive even when the local ones are newer. `newer` lets the most
+    // recently modified copy win, which is what the user expects.
+    if force_resync || !has_list_files_for(cfg.clone(), pair.remote.clone(), pair.local_dir.clone()) {
+        cmd.push("--resync")
+        cmd.push("--resync-mode")
+        cmd.push("newer")
+    }
+
+    // `--recover` resumes from the last good run's listings instead of
+    // demanding a full resync, and `--resilient` lets the *next* run retry
+    // after an error without destroying the baseline.
+    cmd.push("--recover")
+    cmd.push("--resilient")
+
+    // Stop cleanly if Google Drive's 750 GB/day upload quota is reached
+    // instead of hammering the API with 403 retries.
+    cmd.push("--drive-stop-on-upload-limit")
+
+    // Conflict = the file changed on both sides since the last sync. Without
+    // this bisync aborts the run and leaves the state demanding `--resync`.
+    cmd.push("--conflict-resolve")
+    cmd.push(conflict_resolution(cfg.conflict_action.clone()))
+
+    // Apply `sync_mode`: `selective` restricts the primary pair to the
+    // selected folders, adding `--include` per folder.
+    if pair.is_primary {
+        for inc in selective_includes(cfg.clone()) {
+            cmd.push("--include")
+            cmd.push(inc.clone())
+        }
+    }
+
+    // Exclude remote subpaths already owned by other active pairs so a
+    // parent pair (e.g. `gdrive:`) never downloads child pairs into its
+    // own local directory.
+    for exc in sibling_excludes(pair.remote.clone(), all_remotes) {
+        cmd.push("--exclude")
+        cmd.push(exc.clone())
+    }
+
+    // `-v` is not decorative: without verbosity rclone **does not emit a
+    // single line**, so the UI gets no progress and the idle watchdog has
+    // nothing to count.
+    cmd.push("-v")
+    cmd.push("--stats-one-line")
+    cmd.push("--stats=2s")
+
+    match bwlimit_arg(cfg.clone()) {
+        .None => (),
+        .Some(limit) => {
+            cmd.push("--bwlimit")
+            cmd.push(limit)
+        },
+    }
+
+    let threads = std.num.min(std.num.max(cfg.num_threads, 1u64), 64u64)
+    cmd.push("--transfers")
+    cmd.push("${threads}")
+
+    // Lists the remote recursively in a single pass instead of one call
+    // per directory: measured on Drive, 18.74 s -> 1.12 s on a sub-tree,
+    // and fewer API calls (the source of `rateLimitExceeded` aborts).
+    cmd.push("--fast-list")
+
+    for pat in cfg.excluded_patterns {
+        cmd.push("--exclude")
+        cmd.push(pat.clone())
+    }
+    if cfg.skip_hidden {
+        cmd.push("--exclude")
+        cmd.push(".*")
+    }
+    if cfg.proxy_enabled && std.text.len(cfg.proxy_url) > 0u64 {
+        cmd.push("--proxy")
+        cmd.push(cfg.proxy_url.clone())
+    }
+    if cfg.remove_empty_dirs {
+        cmd.push("--remove-empty-dirs")
+    }
+    cmd
+}
+
+/// Builds the `rclone bisync` command for the primary pair, applying the
+/// configuration fully (including automatic exclusions for sibling pairs).
+pub fn build_cmd(cfg: Config) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let pairs = effective_pairs(cfg.clone())
+    let remotes: Vec<str> = Vec.new()
+    let n = pairs.len()
+    let i = 0u64
+    while i < n {
+        let p = pairs.get_cloned(i) ?? ResolvedPair { remote: "", local_dir: "", is_primary: false }
+        remotes.push(p.remote)
+        i = i + 1u64
+    }
+    let first = pairs.get_cloned(0u64) ?? ResolvedPair { remote: "", local_dir: "", is_primary: false }
+    build_cmd_for_pair_resync(cfg, first, remotes, false)
+}
+
+/// Builds the `rclone bisync` command for a specific [`ResolvedPair`].
+pub fn build_cmd_for_pair(cfg: Config, pair: ResolvedPair) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let pairs = effective_pairs(cfg.clone())
+    let remotes: Vec<str> = Vec.new()
+    let n = pairs.len()
+    let i = 0u64
+    while i < n {
+        let p = pairs.get_cloned(i) ?? ResolvedPair { remote: "", local_dir: "", is_primary: false }
+        remotes.push(p.remote)
+        i = i + 1u64
+    }
+    build_cmd_for_pair_resync(cfg, pair, remotes, false)
+}
+// ---------------------------------------------------------------------------
+// Process RUNNER half: port of the Rust `SyncEngine::run_with_callback`,
+// `run_pair` and `run_pair_once` (the streaming stderr half of sync.rs).
+//
+// The Rust engine spawns `rclone` and streams stderr line by line, invoking
+// an `on_line` callback per line and killing the child when output goes
+// silent for `SYNC_IDLE_TIMEOUT` (900 s). Blood's `std.sys.Process.run_status`
+// captures the whole output AFTER the run, so neither streaming nor mid-run
+// silence observation is possible: the port (a) returns the progress events
+// as a `Vec<SyncEvent>` and (b) replaces the idle watchdog with a generous
+// wall budget ([`SYNC_WALL_BUDGET_SECS`]) that only catches true hangs. The
+// `SyncEngine` methods map to free functions taking `cfg: Config`, as in the
+// pure/FS half above.
+// ---------------------------------------------------------------------------
+
+/// Wall budget (seconds) for one `rclone bisync` run.
+///
+/// Rust used a 900 s IDLE timeout (kill only on silence); Blood's
+/// `run_status` captures output after the run and cannot observe silence, so
+/// the port uses a generous wall budget via `std.sys.timeout` that only
+/// catches true hangs; `Output.timed_out` maps to [`GdriveError.SyncTimeout`].
+pub const SYNC_WALL_BUDGET_SECS: u64 = 14400
+
+/// One line of captured rclone output with its parsed progress.
+///
+/// Replaces Rust's `on_line` callback: captured output makes streaming
+/// impossible, so events are returned in [`SyncRun`] instead. `transferred`
+/// and `total` are the last parsed stats values at this line (0 until the
+/// first stats line), mirroring the callback's running counters.
+pub struct SyncEvent {
+    /// The trimmed output line.
+    pub line: str,
+    /// Bytes transferred so far (last parsed stats line).
+    pub transferred: u64,
+    /// Total expected bytes (last parsed stats line).
+    pub total: u64,
+    /// Speed token parsed from this line (e.g. `"12.3 MiB/s"`), if any.
+    pub speed: Option<str>,
+}
+
+/// Result of running (and possibly retrying) one pair's synchronization.
+pub struct SyncRun {
+    /// The outcome for the UI and logs (ok, message, bytes).
+    pub outcome: SyncOutcome,
+    /// One [`SyncEvent`] per non-empty stderr line, in order.
+    pub events: Vec<SyncEvent>,
+    /// `true` if rclone asked for a `--resync` in the last attempt.
+    pub needs_resync: bool,
+}
+
+/// Saturating u64 addition (Rust `saturating_add`): the prelude has no
+/// saturating arithmetic, so the overflow guard is explicit.
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// Runs `rclone` with the given `args` (WITHOUT the program name, the
+/// rclone.blood `run_rclone` convention) under the wall budget and returns
+/// the captured output.
+///
+/// Unlike `run_rclone`, a non-zero exit is data, not a failure: the sync
+/// engine inspects `status` itself to build the failure message. Only I/O
+/// errors and timeouts fail the caller.
+priv fn run_rclone_args(args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { GdriveError } {
+    let cmd = std.sys.command("rclone")
+    let n = std.Vec.len(args)
+    let i = 0u64
+    while i < n {
+        let a = args.get_cloned(i) ?? ""
+        std.sys.arg(mut cmd, a)
+        i = i + 1u64
+    }
+    std.sys.timeout(mut cmd, SYNC_WALL_BUDGET_SECS * 1_000_000_000u64)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => fail .Io(e) }
+    if out.timed_out {
+        fail .SyncTimeout
+    }
+    out
+}
+
+/// Runs `rclone bisync` once for a single pair.
+///
+/// Port of Rust `run_pair_once`: logs the start, builds the command, creates
+/// the local directory (Rust `create_dir_all` on `pair.local_dir`), clears an
+/// orphaned lock, runs rclone under the wall budget, then parses the captured
+/// stderr into progress events, a 10-line error tail and the last stats line.
+/// Returns the outcome and whether rclone asked for a `--resync`, so the
+/// caller can rebuild the baseline exactly once.
+pub fn run_pair_once(cfg: Config, pair: ResolvedPair, all_remotes: Vec<str>, force_resync: bool) -> SyncRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { GdriveError } {
+    log_write(cfg.clone(), .Info, "Sync", "${t(cfg.language.clone(), "sync_manager.starting")} (${pair.remote})", true)?
+    let args = build_cmd_for_pair_resync(cfg.clone(), pair.clone(), all_remotes.clone(), force_resync)
+    // Rust: `std::fs::create_dir_all(&sync_dir)?` where sync_dir IS
+    // `pair.local_dir` (build_cmd_for_pair_resync line 149 of sync.rs).
+    try { std.sys.Fs.make_dir_all(pair.local_dir.clone())? } catch { e => fail .Io(e) }
+    log_write(cfg.clone(), .Debug, "Sync", "Cmd: ${std.text.join(args, " ")}", false)?
+    // Clear an orphaned lock if rclone bisync is no longer running.
+    clear_orphan_lock_for(cfg.clone(), pair.remote.clone(), pair.local_dir.clone())
+    // `args[0]` is the program name ("rclone"); `run_rclone_args` prepends
+    // it itself (rclone.blood convention), so pass the rest.
+    let rest: Vec<str> = Vec.new()
+    let an = std.Vec.len(args)
+    let ai = 1u64
+    while ai < an {
+        rest.push(args.get_cloned(ai) ?? "")
+        ai = ai + 1u64
+    }
+    let out = run_rclone_args(rest)?
+    // Parse the captured stderr: rclone writes logs and `--stats` to stderr
+    // (the Rust original discards stdout; the fake Process layer replicates
+    // that contract).
+    let events: Vec<SyncEvent> = Vec.new()
+    let tail: Vec<str> = Vec.new()
+    let transferred: u64 = 0u64
+    let total: u64 = 0u64
+    let last_stats: Option<str> = .None
+    let needs_flag: bool = false
+    let lines = out.stderr.lines()
+    let ln = lines.len()
+    let li = 0u64
+    while li < ln {
+        let line = lines.get_cloned(li) ?? ""
+        let l = std.text.trim(line).clone()
+        if std.text.len(l) > 0u64 {
+            // Keep the last 10 lines for the failure detail (Rust's
+            // `VecDeque` with `pop_front`; Vec has no pop_front, so the
+            // oldest line is dropped by re-slicing).
+            if tail.len() >= 10u64 {
+                tail = tail.slice(1u64, tail.len())
+            }
+            tail.push(l.clone())
+            if needs_resync(l.clone()) {
+                needs_flag = true
+            }
+            if is_error_line(l.clone()) {
+                log_write(cfg.clone(), .Error, "Sync", l.clone(), false)?
+            }
+            match parse_stats(l.clone()) {
+                .Some((tr, to)) => {
+                    transferred = tr
+                    total = to
+                    last_stats = .Some(l.clone())
+                },
+                .None => (),
+            }
+            let speed = parse_speed(l.clone())
+            events.push(SyncEvent { line: l.clone(), transferred: transferred, total: total, speed: speed })
+        }
+        li = li + 1u64
+    }
+    let ok = match out.status {
+        std.sys.Exit.Code { code: 0 } => true,
+        _ => false,
+    }
+    // The failure detail comes from the tail (stderr was already consumed by
+    // the parse loop, as in Rust): prefer the LAST line containing "ERROR"
+    // (Rust `tail.iter().rev().find(...)` — reversed scan), else the last
+    // line, else "".
+    let tl = tail.len()
+    let found: str = loop (i: u64 = tl, acc: str = "") {
+        if i == 0u64 {
+            break acc
+        }
+        let cand = tail.get_cloned(i - 1u64) ?? ""
+        if cand.contains("ERROR") {
+            break cand
+        }
+        continue(i - 1u64, acc)
+    }
+    let detail: str = if std.text.len(found) > 0u64 {
+        found
+    } else if tl > 0u64 {
+        tail.get_cloned(tl - 1u64) ?? ""
+    } else {
+        "".clone()
+    }
+    let message = if ok {
+        t(cfg.language.clone(), "sync_manager.completed")
+    } else {
+        "${t(cfg.language.clone(), "sync_manager.failed")}: ${std.text.trim(detail).clone()}"
+    }
+    let level: Level = if ok { .Info } else { .Error }
+    log_write(cfg.clone(), level, "Sync", message.clone(), true)?
+    // The success path left no trace of rclone in the log, so a run that
+    // "completes" in the same second is undeterminable. The last stats line
+    // says how much actually moved (or that nothing moved at all).
+    let no_transfers = t(cfg.language.clone(), "log.sync.no_transfers")
+    let summary = last_stats ?? no_transfers
+    log_write(cfg, .Info, "Sync", "rclone: ${summary}", false)?
+    SyncRun {
+        outcome: SyncOutcome { ok: ok, message: message, transferred: transferred, total: total },
+        events: events,
+        needs_resync: needs_flag,
+    }
+}
+
+/// Runs `rclone bisync` for a single resolved pair, recovering the baseline
+/// once if bisync reports that it needs a `--resync`.
+///
+/// EXACTLY ONE retry: `--resync` rebuilds the baseline, so a second failure
+/// is a real error (quota, permissions) and retrying again would only hide
+/// it (Rust comment, kept).
+pub fn run_pair(cfg: Config, pair: ResolvedPair, all_remotes: Vec<str>) -> SyncRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { GdriveError } {
+    let first = run_pair_once(cfg.clone(), pair.clone(), all_remotes.clone(), false)?
+    if first.outcome.ok || !first.needs_resync {
+        return first
+    }
+    log_write(cfg.clone(), .Info, "Sync", "${t(cfg.language.clone(), "sync_manager.recovering")} (${pair.remote})", true)?
+    // Exactly one retry: a second failure is a real error.
+    let second = run_pair_once(cfg, pair, all_remotes, true)?
+    second
+}
+
+/// Runs every active pair sequentially and aggregates the results.
+///
+/// Port of Rust `run_with_callback`: a failing pair (for example hitting
+/// Google Drive's daily upload quota) does not stop the remaining independent
+/// pairs, and the combined outcome reports every failure joined with `" | "`.
+/// Rust special-cases a single pair to skip the aggregation, but the behavior
+/// is identical, so the loop is kept for simplicity. Progress events cannot
+/// be streamed (captured output), so they are collected in order and returned
+/// in [`SyncRun.events`].
+pub fn run_all(cfg: Config) -> SyncRun needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { GdriveError } {
+    let pairs = effective_pairs(cfg.clone())
+    let all_remotes: Vec<str> = Vec.new()
+    let rn = pairs.len()
+    let ri = 0u64
+    while ri < rn {
+        let p = pairs.get_cloned(ri) ?? ResolvedPair { remote: "", local_dir: "", is_primary: false }
+        all_remotes.push(p.remote)
+        ri = ri + 1u64
+    }
+    let all_ok: bool = true
+    let total_transferred: u64 = 0u64
+    let total_expected: u64 = 0u64
+    let failures: Vec<str> = Vec.new()
+    let events_all: Vec<SyncEvent> = Vec.new()
+    let n = pairs.len()
+    let i = 0u64
+    while i < n {
+        let pair = pairs.get_cloned(i) ?? ResolvedPair { remote: "", local_dir: "", is_primary: false }
+        // `run_pair` fails with exactly one error type, so `try` without
+        // `catch` yields the Result; the Err arm keeps Rust's behavior
+        // (remaining pairs still run, the failure is logged and reported).
+        let res: Result<SyncRun, GdriveError> = try { run_pair(cfg.clone(), pair.clone(), all_remotes.clone())? }
+        match res {
+            .Ok(run) => {
+                total_transferred = sat_add_u64(total_transferred, run.outcome.transferred)
+                total_expected = sat_add_u64(total_expected, run.outcome.total)
+                for ev in run.events {
+                    events_all.push(ev.clone())
+                }
+                if !run.outcome.ok {
+                    all_ok = false
+                    failures.push("${pair.remote}: ${run.outcome.message}")
+                }
+            },
+            .Err(e) => {
+                all_ok = false
+                let detail = error_message(e, cfg.language.clone())
+                failures.push("${pair.remote}: ${detail}")
+                // Rust logs the pair failure inside the Err arm and ignores
+                // log-write failures there; the log is kept, its error is
+                // swallowed.
+                let _ = try { log_write(cfg.clone(), .Error, "Sync", "${pair.remote}: ${detail}", true)? } catch { e2 => () }
+            },
+        }
+        i = i + 1u64
+    }
+    let message = if all_ok {
+        t(cfg.language.clone(), "sync_manager.completed")
+    } else {
+        std.text.join(failures, " | ")
+    }
+    SyncRun {
+        outcome: SyncOutcome { ok: all_ok, message: message, transferred: total_transferred, total: total_expected },
+        events: events_all,
+        needs_resync: false,
+    }
+}

@@ -1,0 +1,74 @@
+namespace gdrivebld
+
+/// GDrive core error type, mirroring the Rust `thiserror` enum in error.rs.
+pub enum GdriveError {
+    /// File-system input/output error; detail stays verbatim (never translated).
+    Io(std.sys.IoError),
+    /// The configuration could not be (de)serialized.
+    Json(std.json.Bad),
+    /// `rclone` could not be run or returned an error; detail stays verbatim.
+    Rclone(str),
+    /// rclone stopped emitting output for the idle timeout.
+    SyncTimeout,
+    /// A subprocess ended with a non-zero exit code.
+    ProcessExit(u8),
+    /// The configuration could not be written.
+    SaveConfig { path: str, detail: str },
+    /// A configuration value was invalid.
+    InvalidConfig { key: str, value: str },
+}
+
+/// Short English name for an I/O kind.
+priv fn io_kind_str(kind: std.sys.IoKind) -> str {
+    match kind {
+        std.sys.IoKind.NotFound => "not found",
+        std.sys.IoKind.Denied => "permission denied",
+        std.sys.IoKind.BrokenPipe => "broken pipe",
+        std.sys.IoKind.WouldBlock => "would block",
+        std.sys.IoKind.Invalid => "invalid input",
+        _ => "io error",
+    }
+}
+
+/// Developer-facing English Display text, mirroring the Rust `#[error(...)]` strings.
+pub fn error_display(e: GdriveError) -> str {
+    match e {
+        GdriveError.Io(err) => "io: ${io_kind_str(err.kind)}",
+        GdriveError.Json(_) => "invalid config JSON",
+        GdriveError.Rclone(detail) => "rclone: ${detail}",
+        GdriveError.SyncTimeout => "rclone went idle: sync aborted after stalling",
+        GdriveError.ProcessExit(code) => "subprocess exited with code ${code}",
+        GdriveError.SaveConfig { path, detail } => {
+            "could not persist the configuration to ${path}: ${detail}"
+        }
+        GdriveError.InvalidConfig { key, value } => {
+            "invalid configuration value for '${key}': ${value}"
+        }
+    }
+}
+
+/// User-facing localized text for this error; Io and Rclone details stay verbatim.
+pub fn error_message(e: GdriveError, lang: str) -> str {
+    match e {
+        GdriveError.Io(_) | GdriveError.Rclone(_) => error_display(e),
+        GdriveError.Json(_) => t_args(lang, "error.serde", ["malformed JSON"]),
+        GdriveError.SyncTimeout => t(lang, "error.sync_timeout"),
+        GdriveError.ProcessExit(code) => t_args(lang, "error.process_exit", ["${code}"]),
+        GdriveError.SaveConfig { path, detail } => {
+            t_args(lang, "error.save_config", [path.clone(), detail.clone()])
+        }
+        GdriveError.InvalidConfig { key, value } => {
+            t_args(lang, "error.invalid_config", [key.clone(), value.clone()])
+        }
+    }
+}
+
+/// Wrap a `std.sys.IoError` into a [`GdriveError`].
+pub fn io_fail(move e: std.sys.IoError) -> GdriveError {
+    .Io(e)
+}
+
+/// Wrap a `std.json.Bad` into a [`GdriveError`].
+pub fn json_fail(move e: std.json.Bad) -> GdriveError {
+    .Json(e)
+}

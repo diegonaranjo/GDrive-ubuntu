@@ -1,0 +1,211 @@
+namespace gdrivebld
+
+// Tests for the rclone process wrappers (rclone.blood). `std.sys.Process` is
+// replaced by fake layers that script canned `std.sys.Output`s. The layer
+// methods inspect `cmd.args` (the fields are readable from the layer) to choose
+// a response, so one layer can answer a multi-command wrapper; scenarios that
+// need the same command to give a different outcome use a dedicated layer.
+//
+// The lsd fixture is the same one used by the parser tests
+// (tests/multi_pair.rs): four metadata columns then a name that may contain
+// spaces.
+
+/// `rclone about` stdout used by the success/regression scenarios.
+priv const ABOUT_JSON: str = r#"{"total":1}"#
+
+/// `rclone lsd` stdout fixture (4 metadata columns, names with spaces).
+priv const LSD_OUT: str = "           0 2026-12-08 11:16:36        -1 Digitar\n0 2026-08-03 16:04:11        -1 Google AI Studio\n0 2026-12-08 11:44:56        -1 Imagenes\n"
+
+/// Builds a successful (exit 0) captured output with the given stdout.
+priv fn ok_out(s: str) -> std.sys.Output {
+    std.sys.Output { status: std.sys.Exit.Code { code: 0 }, stdout: s.clone(), stderr: "" }
+}
+
+/// Builds a non-zero (exit 1) output: `run_status` reports it as data, never as
+/// a failure, which is exactly what `run_rclone` must treat as `.None`.
+priv fn fail_out() -> std.sys.Output {
+    std.sys.Output { status: std.sys.Exit.Code { code: 1 }, stdout: "", stderr: "" }
+}
+
+/// Every command succeeds with a sensible canned stdout: `about` -> the JSON,
+/// `listremotes` -> `gdrive:`+`other:`, `lsd` -> the fixture, anything else
+/// (config/backend) -> empty. Covers the single-command success paths and the
+/// `rclone_is_authorized` happy path (remote listed + about exit 0).
+pub layer FakeAllOk: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let first = cmd.args.get_cloned(0u64) ?? ""
+        if first == "about" {
+            ok_out(ABOUT_JSON)
+        } else if first == "listremotes" {
+            ok_out("gdrive:\nother:\n")
+        } else if first == "lsd" {
+            ok_out(LSD_OUT)
+        } else {
+            ok_out("")
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/x" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// Every command exits non-zero, so every wrapper collapses to `.None`/`false`.
+pub layer FakeFail: std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { fail_out() }
+    fn self_path() -> str fails { std.sys.IoError } { "/x" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// `listremotes` lists `gdrive:` but `about` exits non-zero (token rejected).
+pub layer FakeAuthAboutFail: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let first = cmd.args.get_cloned(0u64) ?? ""
+        if first == "listremotes" { ok_out("gdrive:\n") } else { fail_out() }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/x" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// `listremotes` does NOT list `gdrive:` (only `other:`), so authorization
+/// fails before `about` is ever consulted.
+pub layer FakeAuthRemoteMissing: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let first = cmd.args.get_cloned(0u64) ?? ""
+        if first == "listremotes" { ok_out("other:\n") } else { ok_out("") }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/x" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// `config show` carries a `user = ` line, so the email comes from the config.
+pub layer FakeEmailConfigUser: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let first = cmd.args.get_cloned(0u64) ?? ""
+        if first == "config" { ok_out("id = 1\nuser = someone@example.com\n") } else { fail_out() }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/x" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// `config show` has no user/account/email line; `backend user` returns a JSON
+/// object with an `email` field.
+pub layer FakeEmailBackend: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let first = cmd.args.get_cloned(0u64) ?? ""
+        if first == "config" { ok_out("id = 1\n") } else if first == "backend" { ok_out(r#"{"email":"x@y.z"}"#) } else { fail_out() }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/x" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// Neither `config show` nor `backend user` yields an email (config has no user
+/// line; backend JSON has no `email`/`userEmailAddress` field).
+pub layer FakeEmailNone: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let first = cmd.args.get_cloned(0u64) ?? ""
+        if first == "config" { ok_out("id = 1\n") } else if first == "backend" { ok_out("{}") } else { fail_out() }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/x" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "remote exists trims colon suffix" {
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sys.Env.Fixed(move env.clone()), FakeAllOk } {
+        assert rclone_remote_exists(.None) == true
+        assert rclone_remote_exists(.Some("gdrive:")) == true
+        assert rclone_remote_exists(.Some("nope:")) == false
+    }
+    provide { std.sys.Env.Fixed(move env), FakeFail } {
+        assert rclone_remote_exists(.None) == false
+    }
+}
+
+test "authorized reflects about success" {
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sys.Env.Fixed(move env.clone()), FakeAllOk } {
+        assert rclone_is_authorized() == true
+    }
+    provide { std.sys.Env.Fixed(move env.clone()), FakeAuthAboutFail } {
+        assert rclone_is_authorized() == false
+    }
+    provide { std.sys.Env.Fixed(move env), FakeAuthRemoteMissing } {
+        assert rclone_is_authorized() == false
+    }
+}
+
+test "about returns stdout on success" {
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sys.Env.Fixed(move env.clone()), FakeAllOk } {
+        assert rclone_about() == .Some(ABOUT_JSON)
+    }
+    provide { std.sys.Env.Fixed(move env), FakeFail } {
+        assert rclone_about() == .None
+    }
+}
+
+test "user email from config show" {
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sys.Env.Fixed(move env.clone()), FakeEmailConfigUser } {
+        assert rclone_user_email() == .Some("someone@example.com")
+    }
+    provide { std.sys.Env.Fixed(move env.clone()), FakeEmailBackend } {
+        assert rclone_user_email() == .Some("x@y.z")
+    }
+    provide { std.sys.Env.Fixed(move env), FakeEmailNone } {
+        assert rclone_user_email() == .None
+    }
+}
+
+test "lsd parses folders" {
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sys.Env.Fixed(move env.clone()), FakeAllOk } {
+        assert rclone_lsd("gdrive:") == ["Digitar", "Google AI Studio", "Imagenes"]
+    }
+    provide { std.sys.Env.Fixed(move env), FakeFail } {
+        assert rclone_lsd("gdrive:") == Vec.new()
+    }
+}
+
+test "sign out" {
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sys.Env.Fixed(move env.clone()), FakeAllOk } {
+        assert rclone_sign_out() == true
+    }
+    provide { std.sys.Env.Fixed(move env), FakeFail } {
+        assert rclone_sign_out() == false
+    }
+}
+
+test "wrappers capture stdout instead of leaking it" {
+    let env = std.sys.EnvMap.from_in(.Exact, [])?
+    provide { std.sys.Env.Fixed(move env.clone()), FakeAllOk } {
+        let a = rclone_about()
+        assert a == .Some(ABOUT_JSON)
+        assert a == .Some("{\"total\":1}")
+    }
+    provide { std.sys.Env.Fixed(move env), FakeFail } {
+        let a = rclone_about()
+        assert a == .None
+    }
+}

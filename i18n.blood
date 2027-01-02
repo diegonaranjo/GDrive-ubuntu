@@ -1,0 +1,185 @@
+namespace gdrivebld
+
+/// Languages the catalogs ship with: (code, native label).
+pub fn available_languages() -> Vec<(str, str)> {
+    [("es", "Español"), ("en", "English")]
+}
+
+/// Spanish catalog lookup; `Option.None` for unknown keys.
+priv fn catalog_es(key: str) -> Option<str> {
+    match key {
+        "status.idle" => .Some("Listo"),
+        "status.syncing" => .Some("Sincronizando…"),
+        "status.paused" => .Some("Pausado"),
+        "status.error" => .Some("Error"),
+        "sync_manager.starting" => .Some("Iniciando sincronización"),
+        "sync_manager.recovering" => .Some("Recuperando la línea base (--resync)"),
+        "sync_manager.completed" => .Some("Sincronización completada"),
+        "sync_manager.failed" => .Some("Error en sincronización"),
+        "sync_manager.paused" => .Some("Pausado"),
+        "sync_manager.resumed" => .Some("Reanudado"),
+        "sync.finished_ok" => .Some("Sincronización completada"),
+        "sync.finished_error" => .Some("Error de sincronización"),
+        "account.storage_used" => .Some("{used} de {total} usados"),
+        "account.no_limit" => .Some("Sin límite"),
+        "account.no_storage_info" => .Some("No se pudo obtener información"),
+        "account.not_signed_in" => .Some("Not signed in"),
+        "account.google_drive_account" => .Some("Google Drive account"),
+        "error.serde" => .Some("config JSON inválido: {0}"),
+        "error.sync_timeout" => .Some("rclone sin actividad: se terminó el sync por estancamiento"),
+        "error.process_exit" => .Some("subproceso salió con código {0}"),
+        "error.save_config" => .Some("no se pudo persistir la configuración en {0}: {1}"),
+        "error.invalid_config" => .Some("valor de configuración inválido para '{0}': {1}"),
+        "log.sync.no_stderr" => .Some("sin stderr disponible"),
+        "log.sync.no_transfers" => .Some("sin transferencias"),
+        "log.sync.orphan_lock_removed" => .Some("Lock huérfano eliminado: {0}"),
+        "log.sync.lock_unreadable" => .Some("No se pudo leer el lock de bisync: {0}"),
+        "log.daemon.sync_dir_missing" => .Some("sync_dir no existe: {0}"),
+        "log.daemon.watcher_start_failed" => .Some("no se pudo iniciar el watcher: {0}"),
+        "log.daemon.watching" => .Some("observando cambios en {0}"),
+        "log.watcher.dir_missing" => .Some("watch dir no existe: {0}"),
+        "log.watcher.create_failed" => .Some("crear watcher: {0}"),
+        "tray.idle" => .Some("Listo"),
+        "tray.syncing" => .Some("Sincronizando…"),
+        "tray.paused" => .Some("Pausado"),
+        "tray.error" => .Some("Error"),
+        "tray.session_started" => .Some("Sesión iniciada"),
+        "tray.settings" => .Some("Configuración"),
+        "tray.sync_now" => .Some("Sincronizar ahora"),
+        "tray.pause" => .Some("Pausar"),
+        "tray.resume" => .Some("Reanudar"),
+        "tray.open_folder" => .Some("Abrir carpeta local"),
+        "tray.open_browser" => .Some("Abrir en navegador"),
+        "tray.manage_account" => .Some("Gestionar cuenta"),
+        "tray.sign_in" => .Some("Iniciar sesión con Google"),
+        "tray.sign_out" => .Some("Cerrar sesión"),
+        "tray.quit" => .Some("Salir"),
+        "tray.notify_sync_started" => .Some("Sincronización iniciada"),
+        "tray.notify_opening_browser" => .Some("Abriendo navegador para iniciar sesión…"),
+        "tray.notify_signin_ok" => .Some("Sesión iniciada correctamente"),
+        "tray.notify_signin_fail" => .Some("No se pudo iniciar sesión"),
+        "tray.notify_signout_ok" => .Some("Sesión cerrada"),
+        "tray.notify_signout_fail" => .Some("No se pudo cerrar sesión"),
+        "tray.sync_paused" => .Some("Sincronización pausada"),
+        "tray.sync_resumed" => .Some("Sincronización reanudada"),
+        _ => .None,
+    }
+}
+
+/// English catalog lookup; `Option.None` for unknown keys.
+priv fn catalog_en(key: str) -> Option<str> {
+    match key {
+        "status.idle" => .Some("Ready"),
+        "status.syncing" => .Some("Syncing…"),
+        "status.paused" => .Some("Paused"),
+        "status.error" => .Some("Error"),
+        "sync_manager.starting" => .Some("Starting sync"),
+        "sync_manager.recovering" => .Some("Recovering the baseline (--resync)"),
+        "sync_manager.completed" => .Some("Sync completed"),
+        "sync_manager.failed" => .Some("Sync error"),
+        "sync_manager.paused" => .Some("Paused"),
+        "sync_manager.resumed" => .Some("Resumed"),
+        "sync.finished_ok" => .Some("Sync completed"),
+        "sync.finished_error" => .Some("Sync error"),
+        "account.storage_used" => .Some("{used} of {total} used"),
+        "account.no_limit" => .Some("No limit"),
+        "account.no_storage_info" => .Some("Could not retrieve information"),
+        "account.not_signed_in" => .Some("Not signed in"),
+        "account.google_drive_account" => .Some("Google Drive account"),
+        "error.serde" => .Some("invalid config JSON: {0}"),
+        "error.sync_timeout" => .Some("rclone went idle: sync aborted after stalling"),
+        "error.process_exit" => .Some("subprocess exited with code {0}"),
+        "error.save_config" => .Some("could not persist the configuration to {0}: {1}"),
+        "error.invalid_config" => .Some("invalid configuration value for '{0}': {1}"),
+        "log.sync.no_stderr" => .Some("no stderr available"),
+        "log.sync.no_transfers" => .Some("no transfers"),
+        "log.sync.orphan_lock_removed" => .Some("Orphaned lock removed: {0}"),
+        "log.sync.lock_unreadable" => .Some("Could not read the bisync lock: {0}"),
+        "log.daemon.sync_dir_missing" => .Some("sync_dir does not exist: {0}"),
+        "log.daemon.watcher_start_failed" => .Some("could not start the watcher: {0}"),
+        "log.daemon.watching" => .Some("watching for changes in {0}"),
+        "log.watcher.dir_missing" => .Some("watch dir does not exist: {0}"),
+        "log.watcher.create_failed" => .Some("create watcher: {0}"),
+        "tray.idle" => .Some("Ready"),
+        "tray.syncing" => .Some("Syncing…"),
+        "tray.paused" => .Some("Paused"),
+        "tray.error" => .Some("Error"),
+        "tray.session_started" => .Some("Signed in"),
+        "tray.settings" => .Some("Settings"),
+        "tray.sync_now" => .Some("Sync now"),
+        "tray.pause" => .Some("Pause"),
+        "tray.resume" => .Some("Resume"),
+        "tray.open_folder" => .Some("Open local folder"),
+        "tray.open_browser" => .Some("Open in browser"),
+        "tray.manage_account" => .Some("Manage account"),
+        "tray.sign_in" => .Some("Sign in to Google"),
+        "tray.sign_out" => .Some("Sign out"),
+        "tray.quit" => .Some("Quit"),
+        "tray.notify_sync_started" => .Some("Sync started"),
+        "tray.notify_opening_browser" => .Some("Opening browser to sign in…"),
+        "tray.notify_signin_ok" => .Some("Signed in successfully"),
+        "tray.notify_signin_fail" => .Some("Sign-in failed"),
+        "tray.notify_signout_ok" => .Some("Signed out"),
+        "tray.notify_signout_fail" => .Some("Sign-out failed"),
+        "tray.sync_paused" => .Some("Sync paused"),
+        "tray.sync_resumed" => .Some("Sync resumed"),
+        _ => .None,
+    }
+}
+
+/// Translate `key` for `lang`; unknown languages fall back to Spanish,
+/// unknown keys return the key itself.
+pub fn t(lang: str, key: str) -> str {
+    let found: Option<str> = if lang == "en" { catalog_en(key) } else { catalog_es(key) }
+    found ?? key
+}
+
+/// Positional substitution of `{0}`, `{1}`, … with `args`, applied to `t(lang, key)`.
+pub fn t_args(lang: str, key: str, args: Vec<str>) -> str {
+    subst_positional(t(lang, key), args.clone(), 0)
+}
+
+/// Recursively replace `{i}` tokens with `args[i]` until args run out.
+priv fn subst_positional(move text: str, move args: Vec<str>, i: u64) -> str {
+    if i >= args.len() { return text }
+    subst_positional(text.replace("{${i}}", args[i].clone()), move args, i + 1)
+}
+
+/// Named substitution of `{name}` tokens with `pairs`, applied to `t(lang, key)`.
+pub fn t_kv(lang: str, key: str, pairs: Vec<(str, str)>) -> str {
+    subst_named(t(lang, key), pairs.clone(), 0)
+}
+
+/// Recursively replace `{name}` tokens with pair values until pairs run out.
+priv fn subst_named(move text: str, move pairs: Vec<(str, str)>, i: u64) -> str {
+    if i >= pairs.len() { return text }
+    let pair: (str, str) = pairs[i].clone()
+    let name: str = pair.0
+    let value: str = pair.1
+    subst_named(text.replace("{${name}}", value), move pairs, i + 1)
+}
+
+/// Sorted keys of the catalog for `lang` (both languages ship the same keys).
+pub fn catalog_keys(lang: str) -> Vec<str> {
+    let _ = lang
+    [
+        "account.google_drive_account", "account.no_limit", "account.no_storage_info",
+        "account.not_signed_in", "account.storage_used",
+        "error.invalid_config", "error.process_exit", "error.save_config",
+        "error.serde", "error.sync_timeout",
+        "log.daemon.sync_dir_missing", "log.daemon.watcher_start_failed",
+        "log.daemon.watching", "log.sync.lock_unreadable", "log.sync.no_stderr",
+        "log.sync.no_transfers", "log.sync.orphan_lock_removed",
+        "log.watcher.create_failed", "log.watcher.dir_missing",
+        "status.error", "status.idle", "status.paused", "status.syncing",
+        "sync.finished_error", "sync.finished_ok",
+        "sync_manager.completed", "sync_manager.failed", "sync_manager.paused",
+        "sync_manager.recovering", "sync_manager.resumed", "sync_manager.starting",
+        "tray.error", "tray.idle", "tray.manage_account", "tray.notify_opening_browser",
+        "tray.notify_signin_fail", "tray.notify_signin_ok", "tray.notify_signout_fail",
+        "tray.notify_signout_ok", "tray.notify_sync_started", "tray.open_browser",
+        "tray.open_folder", "tray.pause", "tray.paused", "tray.quit", "tray.resume",
+        "tray.session_started", "tray.settings", "tray.sign_in", "tray.sign_out",
+        "tray.sync_now", "tray.sync_paused", "tray.sync_resumed", "tray.syncing",
+    ]
+}

@@ -1,0 +1,17 @@
+namespace gdrivebld
+
+// Only the pure helper is tested here: `cli_usage()` is a pure string fn.
+// `main()` and the `cmd_*` dispatch fns need Host services (Stdio/Process/Env)
+// and are covered by the real-binary smoke runs instead.
+
+test "cli_usage carries the usage line" {
+    let u = cli_usage()
+    assert u.contains("usage: gdrive-core")
+    assert u.contains("about|authorized|email|version")
+}
+
+test "cli_usage carries the app version" {
+    let u = cli_usage()
+    assert u.contains("version: ${APP_VERSION}")
+    assert u.contains("2.1.0")
+}

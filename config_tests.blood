@@ -1,0 +1,242 @@
+namespace gdrivebld
+
+test "config_default matches the Rust defaults" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let d = config_default()
+        assert d.sync_dir == "/home/u/GoogleDrive"
+        assert d.sync_pairs.len() == 0u64
+        assert d.sync_interval == "manual"
+        assert d.watch_changes == false
+        assert d.paused == false
+        assert d.bandwidth_limit == ""
+        assert d.download_limit == ""
+        assert d.upload_limit == ""
+        assert d.selected_folders.len() == 0u64
+        assert d.excluded_patterns.len() == 10u64
+        assert d.excluded_patterns.contains("*.tmp")
+        assert d.excluded_patterns.contains("*.swp")
+        assert d.excluded_patterns.contains(".DS_Store")
+        assert d.excluded_patterns.contains("Thumbs.db")
+        assert d.excluded_patterns.contains(r#"~$*"#)
+        assert d.excluded_patterns.contains("**/node_modules/**")
+        assert d.excluded_patterns.contains("**/venv/**")
+        assert d.excluded_patterns.contains("**/.venv/**")
+        assert d.excluded_patterns.contains("**/__pycache__/**")
+        assert d.excluded_patterns.contains("**/target/**")
+        assert d.sync_mode == "mirror"
+        assert d.notifications_enabled == true
+        assert d.launch_on_startup == true
+        assert d.show_in_file_manager == true
+        assert d.proxy_enabled == false
+        assert d.proxy_url == ""
+        assert d.encryption_enabled == false
+        assert d.logging_enabled == true
+        assert d.log_level == "info"
+        assert d.log_rotate == true
+        assert d.log_max_size_mb == 10u64
+        assert d.log_max_files == 5u64
+        assert d.conflict_action == "newer"
+        assert d.remove_empty_dirs == false
+        assert d.skip_hidden == true
+        assert d.num_threads == 8u64
+        assert d.language == "es"
+        assert d.window_width == 1000i64
+        assert d.window_height == 700i64
+        assert d.last_sync == ""
+        assert d.last_sync_ok == false
+    }
+}
+
+test "config_load merges partial JSON over defaults" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        std.sys.Fs.make_dir_all("/home/u/.config/gdrive")?
+        let doc = r#"{"sync_dir":"/tmp/x","num_threads":4}"#
+        std.sys.Fs.write_atomic("/home/u/.config/gdrive/settings.json", std.bytes.of_str(doc).view_of())?
+        let cfg = config_load()?
+        assert cfg.sync_dir == "/tmp/x"
+        assert cfg.num_threads == 4u64
+        assert cfg.language == "es"
+        assert cfg.sync_pairs.len() == 0u64
+        assert cfg.skip_hidden == true
+        assert cfg.excluded_patterns.len() == 10u64
+    }
+}
+
+test "wrong-typed JSON fields fall back to defaults without failing" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        std.sys.Fs.make_dir_all("/home/u/.config/gdrive")?
+        let doc = r#"{"num_threads":"oops","paused":"yes"}"#
+        std.sys.Fs.write_atomic("/home/u/.config/gdrive/settings.json", std.bytes.of_str(doc).view_of())?
+        let cfg = config_load()?
+        assert cfg.num_threads == 8u64
+        assert cfg.paused == false
+    }
+}
+
+test "config_save and config_load roundtrip every field" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        let cfg = config_default()
+        cfg.sync_dir = "/data/docs"
+        cfg.sync_pairs.push(SyncPair { local_path: "/photos", remote_path: "gdrive:Photos", enabled: true })
+        cfg.sync_pairs.push(SyncPair { local_path: "/music", remote_path: "gdrive:Music", enabled: false })
+        cfg.sync_interval = "15min"
+        cfg.watch_changes = true
+        cfg.paused = true
+        cfg.bandwidth_limit = "10m"
+        cfg.download_limit = "5m"
+        cfg.upload_limit = "1m"
+        cfg.selected_folders.push("Docs")
+        cfg.sync_mode = "selective"
+        cfg.notifications_enabled = false
+        cfg.launch_on_startup = false
+        cfg.show_in_file_manager = false
+        cfg.proxy_enabled = true
+        cfg.proxy_url = "socks5://127.0.0.1:1080"
+        cfg.encryption_enabled = true
+        cfg.logging_enabled = false
+        cfg.log_level = "debug"
+        cfg.log_rotate = false
+        cfg.log_max_size_mb = 25u64
+        cfg.log_max_files = 9u64
+        cfg.conflict_action = "overwrite"
+        cfg.remove_empty_dirs = true
+        cfg.skip_hidden = false
+        cfg.num_threads = 16u64
+        cfg.language = "en"
+        cfg.window_width = 1234i64
+        cfg.window_height = 567i64
+        cfg.last_sync = "2026-01-02T03:04:05"
+        cfg.last_sync_ok = true
+        config_save(cfg)?
+        let back = config_load()?
+        assert back.sync_dir == "/data/docs"
+        assert back.sync_pairs.len() == 2u64
+        assert back.sync_pairs[0].local_path == "/photos"
+        assert back.sync_pairs[0].remote_path == "gdrive:Photos"
+        assert back.sync_pairs[0].enabled == true
+        assert back.sync_pairs[1].local_path == "/music"
+        assert back.sync_pairs[1].remote_path == "gdrive:Music"
+        assert back.sync_pairs[1].enabled == false
+        assert back.sync_interval == "15min"
+        assert back.watch_changes == true
+        assert back.paused == true
+        assert back.bandwidth_limit == "10m"
+        assert back.download_limit == "5m"
+        assert back.upload_limit == "1m"
+        assert back.selected_folders.len() == 1u64
+        assert back.selected_folders.contains("Docs")
+        assert back.excluded_patterns.len() == 10u64
+        assert back.sync_mode == "selective"
+        assert back.notifications_enabled == false
+        assert back.launch_on_startup == false
+        assert back.show_in_file_manager == false
+        assert back.proxy_enabled == true
+        assert back.proxy_url == "socks5://127.0.0.1:1080"
+        assert back.encryption_enabled == true
+        assert back.logging_enabled == false
+        assert back.log_level == "debug"
+        assert back.log_rotate == false
+        assert back.log_max_size_mb == 25u64
+        assert back.log_max_files == 9u64
+        assert back.conflict_action == "overwrite"
+        assert back.remove_empty_dirs == true
+        assert back.skip_hidden == false
+        assert back.num_threads == 16u64
+        assert back.language == "en"
+        assert back.window_width == 1234i64
+        assert back.window_height == 567i64
+        assert back.last_sync == "2026-01-02T03:04:05"
+        assert back.last_sync_ok == true
+    }
+}
+
+test "legacy empty JSON object loads defaults" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        std.sys.Fs.make_dir_all("/home/u/.config/gdrive")?
+        let doc = "{}"
+        std.sys.Fs.write_atomic("/home/u/.config/gdrive/settings.json", std.bytes.of_str(doc).view_of())?
+        let cfg = config_load()?
+        let d = config_default()
+        assert cfg.sync_dir == d.sync_dir
+        assert cfg.num_threads == d.num_threads
+        assert cfg.language == d.language
+        assert cfg.skip_hidden == true
+        assert cfg.excluded_patterns.len() == 10u64
+        assert cfg.sync_pairs.len() == 0u64
+    }
+}
+
+test "config_home honors GDRIVE_CONFIG_DIR, then HOME, then bare" {
+    let both = std.sys.EnvMap.from_in(.Exact, [("GDRIVE_CONFIG_DIR", "/tmp/gh"), ("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move both) } {
+        assert config_home() == "/tmp/gh"
+    }
+    let empty_override = std.sys.EnvMap.from_in(.Exact, [("GDRIVE_CONFIG_DIR", ""), ("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move empty_override) } {
+        assert config_home() == "/home/u/.config/gdrive"
+    }
+    let home_only = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move home_only) } {
+        assert config_home() == "/home/u/.config/gdrive"
+    }
+    let bare = std.sys.EnvMap.empty_in(.Exact)
+    provide { std.sys.Env.Fixed(move bare) } {
+        assert config_home() == ".config/gdrive"
+    }
+}
+
+test "config_file ends with settings.json under config_home" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let f: str = config_file()
+        assert f == "/home/u/.config/gdrive/settings.json"
+        assert f.ends_with("settings.json")
+    }
+}
+
+test "exists and reset lifecycle" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        assert config_exists() == false
+        let cfg = config_load()?
+        assert cfg.sync_dir == "/home/u/GoogleDrive"
+        config_save(config_default())?
+        assert config_exists() == true
+        config_reset()?
+        assert config_exists() == false
+        config_reset()?
+    }
+}
+
+test "config_get_str and config_get_bool table" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let d = config_default()
+        assert config_get_str(d, "sync_dir") == .Some("/home/u/GoogleDrive")
+        assert config_get_str(d, "language") == .Some("es")
+        assert config_get_str(d, "log_level") == .Some("info")
+        assert config_get_str(d, "last_sync") == .Some("")
+        assert config_get_str(d, "nope") == .None
+        assert config_get_bool(d, "paused") == .Some(false)
+        assert config_get_bool(d, "skip_hidden") == .Some(true)
+        assert config_get_bool(d, "log_rotate") == .Some(true)
+        assert config_get_bool(d, "last_sync_ok") == .Some(false)
+        assert config_get_bool(d, "nope") == .None
+    }
+}
+
+test "config_save creates the config directory when missing" {
+    let env = std.sys.EnvMap.from_in(.Exact, [("HOME", "/home/u")])?
+    provide { std.sys.MemFs, std.sys.Env.Fixed(move env) } {
+        config_save(config_default())?
+        assert config_exists() == true
+        let back = config_load()?
+        assert back.sync_dir == "/home/u/GoogleDrive"
+        assert back.num_threads == 8u64
+    }
+}

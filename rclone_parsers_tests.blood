@@ -1,0 +1,129 @@
+namespace gdrivebld
+
+// Ports of the parsing tests from `native/gdrive-core/tests/core.rs` and
+// `tests/multi_pair.rs`; the input strings and expected values are the exact
+// ones the Rust suite asserts.
+
+test "parse stats transferred label" {
+    // Long rclone format (exact string from tests/core.rs).
+    assert parse_stats("2026-07-06 12:00:01 INFO : Transferred: 123 / 456, 25%") == .Some((123u64, 456u64))
+    // Compact format with an asterisk.
+    assert parse_stats("2026-07-06 12:00:01 INFO : * 50 / 200, 25%") == .Some((50u64, 200u64))
+    // No stats.
+    assert parse_stats("some unrelated line") == .None
+}
+
+test "parse stats one line mixed units" {
+    // Format rclone v1.74 actually emits with `--stats-one-line -v`: dashed
+    // date and **different units on each side** of the `/`.
+    let l = "2026-09-30 22:05:21 INFO  :   512 MiB / 2 GiB, 25%, 12.3 MiB/s, ETA 10s"
+    assert parse_stats(l) == .Some((512u64 * 1024u64 * 1024u64, 2u64 * 1024u64 * 1024u64 * 1024u64))
+}
+
+test "parse stats decimals" {
+    let l = "2026-09-30 22:05:22 INFO  :     1.5 GiB / 3 GiB, 50%, 0 B/s, ETA -"
+    assert parse_stats(l) == .Some((1610612736u64, 3221225472u64))
+}
+
+test "parse stats zero transfer" {
+    // Real line from a run with nothing to move (NOTICE level, not INFO).
+    let l = "2026-09-30 18:33:45 NOTICE:           0 B / 0 B, -, 0 B/s, ETA -"
+    assert parse_stats(l) == .Some((0u64, 0u64))
+}
+
+test "parse stats ignores per file and symlink lines" {
+    // With `-v` rclone emits a huge number of lines per file: none may be
+    // read as stats (the user's tree has thousands because of node_modules
+    // symlinks).
+    let copy = "2026-09-30 22:05:21 INFO  : big3.bin: Copied (new)"
+    assert parse_stats(copy) == .None
+    let link = "2026-09-30 18:26:50 NOTICE: Documentos/Proyectos/app/web/node_modules/react: Can't follow symlink without -L/--copy-links"
+    assert parse_stats(link) == .None
+    assert parse_stats("/") == .None
+}
+
+test "parse stats does not panic on malformed lines" {
+    // Input is external output: a `/` at position 0 must not overflow
+    // indices, it must return `None`.
+    assert parse_stats("/ 512 MiB, ETA -") == .None
+    assert parse_stats("2026-09-30 22:05:21 INFO : /") == .None
+    assert parse_stats("INFO : 512 MiB /") == .None
+}
+
+test "parse speed real line" {
+    let l = "2026-09-30 22:05:21 INFO  :   512 MiB / 2 GiB, 25%, 12.3 MiB/s, ETA 10s"
+    assert parse_speed(l) == .Some("12.3 MiB/s")
+}
+
+test "parse speed simple" {
+    // Real rclone `--stats-one-line` format: number + unit separated by a space.
+    assert parse_speed("2026-07-06 12:00:01 INFO : Transferred: 1.5 GiB / 2.0 GiB, 75%, 15.2 MiB/s, ETA 1m") == .Some("15.2 MiB/s")
+    // Compact format (no space) number+unit.
+    assert parse_speed("2026-07-06 12:00:01 INFO : avg 800kBytes/s") == .Some("800kBytes/s")
+    // A line without speed → None.
+    assert parse_speed("hola mundo") == .None
+}
+
+test "strip timestamp" {
+    // Rust returns `&line[idx..]` with idx just past `HH:MM:SS`, so the
+    // leading space before the level is KEPT (consumers split on whitespace).
+    assert strip_timestamp("2026-09-30 22:05:21 INFO  : x") == " INFO  : x"
+    // Historical slash-separated date.
+    assert strip_timestamp("2026/09/30 22:05:21 INFO : x") == " INFO : x"
+    // No timestamp: unchanged.
+    assert strip_timestamp("hola mundo") == "hola mundo"
+    // Date without time: unchanged (no `dd:dd:dd` to find).
+    assert strip_timestamp("2026-09-30 something") == "2026-09-30 something"
+}
+
+test "parse lsd preserves spaces in folder names" {
+    // Fixture from tests/multi_pair.rs (the `\`-continuation in the Rust
+    // source strips the leading spaces of the following lines).
+    let out = "           0 2026-12-08 11:16:36        -1 Digitar\n0 2026-08-03 16:04:11        -1 Google AI Studio\n0 2026-12-08 11:44:56        -1 Imagenes\n"
+    assert parse_lsd_output(out) == ["Digitar", "Google AI Studio", "Imagenes"]
+    // Empty lines and lines with fewer than 4 metadata columns are skipped.
+    assert parse_lsd_output("\n   \nabc\n") == Vec.new()
+}
+
+test "classifiers detect file actions" {
+    assert is_file_action_line("2026-12-08 11:45:20 INFO  : photo.jpg: Copied (new)")
+    assert is_file_action_line("2026-12-08 11:45:21 INFO  : old.txt: Deleted")
+    assert is_file_action_line("2026-12-08 11:45:21 INFO  : a.txt: Moved (same dir)")
+    assert is_file_action_line("2026-12-08 11:45:21 INFO  : a.txt: Updated ")
+    assert !is_file_action_line("2026-12-08 11:45:22 INFO  : 10 MiB / 20 MiB, 50%, 1 MiB/s, ETA 10s")
+    assert !is_file_action_line("hola mundo")
+}
+
+test "classifiers detect errors" {
+    assert is_error_line("2026-12-08 11:45:23 ERROR : photo.jpg: Failed to copy")
+    assert is_error_line("ERROR: something broke")
+    assert !is_error_line("2026-12-08 11:45:20 INFO  : all good")
+}
+
+test "needs resync is case insensitive" {
+    // Uppercase message: the Rust check lowercases before matching.
+    assert needs_resync("Bisync aborted. Must run --resync to recover.")
+    assert needs_resync("Bisync critical error: cannot find path")
+    assert !needs_resync("2026-12-08 11:45:20 INFO  : Transferred: 1 / 2")
+}
+
+test "extract oauth url finds the local callback" {
+    let line = "2026-12-08 12:00:00 NOTICE: Please go to http://127.0.0.1:53682/auth?state=abc123xyz"
+    assert extract_oauth_url(line) == .Some("http://127.0.0.1:53682/auth?state=abc123xyz")
+    // The URL stops at the first whitespace byte.
+    let with_tail = std.text.concat(line, " and then some")
+    assert extract_oauth_url(with_tail) == .Some("http://127.0.0.1:53682/auth?state=abc123xyz")
+    assert extract_oauth_url("unrelated log line") == .None
+}
+
+test "size value units" {
+    // Rust maps kb/kib to 1024.0 (not 1024^2): 1.5 KB = 1536 bytes.
+    assert size_value("1.5", "KB") == .Some(1536u64)
+    assert size_value("2", "") == .Some(2u64)
+    assert size_value("0", "B") == .Some(0u64)
+    // Trailing punctuation and mixed case are tolerated.
+    assert size_value("1.045", "GiB,") == .Some(1122060206u64)
+    assert size_value("1", "x") == .None
+    assert size_value("abc", "KB") == .None
+    assert size_value("-5", "KB") == .None
+}
