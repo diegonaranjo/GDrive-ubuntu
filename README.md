@@ -52,7 +52,7 @@ The CLI in `main.blood` covers gdrive-core's headless contract exactly.
 
 ```bash
 blood check          # typecheck
-blood test           # 95+ tests
+blood test           # 95 tests
 blood build --release --opt 3 -o gdrivebld   # -> ./gdrivebld
 ./gdrivebld <about|authorized|email|version|sync>
 ```
@@ -81,7 +81,7 @@ Blood 0.0.30, rclone v1.74.3):
 | `parse_speed` | 173.54 | 153.5 | 1.13× faster |
 | `parse_lsd_output` (20 folders) | 1087.95 | 1517.6 | 1.40× slower |
 | classifiers (`Copied`/`ERROR`/`needs --resync`) | 31.35 | 35.46 | 1.13× slower |
-| `extract_oauth_url` | 178.43 | 41.80 | 4.27× faster |
+| `extract_oauth_url` | 177.92 | 41.80 | 4.26× faster |
 | `bisync_prefix_for` | 101.74 | 88.87 | 1.14× faster |
 | `normalize_remote_path` | 47.17 | 57.62 | 1.22× slower |
 | `sibling_excludes` | 84.75 | 171.2 | 2.02× slower |
