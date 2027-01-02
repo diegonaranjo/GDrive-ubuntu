@@ -1,0 +1,14 @@
+name                                     median ns/iter    p95 ns/iter
+----------------------------------------------------------------------
+bench_parse_stats_label                           79.24          83.13
+bench_parse_stats_one_line                       164.49         173.10
+bench_parse_speed                                149.92         152.10
+bench_parse_lsd_output                          1085.45        1105.72
+bench_classifiers                                 31.15          31.25
+bench_extract_oauth_url                          177.64         186.08
+bench_bisync_prefix                              101.74         112.96
+bench_normalize_remote_path                       47.04          48.74
+bench_sibling_excludes                            84.75          91.44
+bench_conflict_resolution                          1.76           2.01
+bench_bwlimit_arg                                 90.75          97.49
+bench_selective_includes                           2.32           2.39

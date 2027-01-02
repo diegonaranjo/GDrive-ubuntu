@@ -70,7 +70,8 @@ Two harnesses measure the same operations with the same inputs: `bench.blood`
 (run with `blood bench --samples 15`) and `bench/rust_bench.rs` (a small
 Cargo binary depending on `native/gdrive-core`, run with `--release`).
 Medians of 3 runs × 15 samples, on an AMD Ryzen 7 7700 (Linux x86-64,
-Blood 0.0.30, rclone v1.74.3):
+Blood 0.0.30, rclone v1.74.3). Full methodology, per-run raw medians and
+raw outputs live in [`bench/README.md`](bench/README.md) and `bench/results/`:
 
 ### CPU microbenchmarks (ns per operation)
 
@@ -79,7 +80,7 @@ Blood 0.0.30, rclone v1.74.3):
 | `parse_stats` (Transferred: label) | 79.24 | 69.61 | 1.14× faster |
 | `parse_stats` (`--stats-one-line`) | 186.73 | 159.0 | 1.17× faster |
 | `parse_speed` | 173.54 | 153.5 | 1.13× faster |
-| `parse_lsd_output` (20 folders) | 1087.95 | 1517.6 | 1.40× slower |
+| `parse_lsd_output` (20 folders) | 1087.95 | 1517.6 | 1.39× slower |
 | classifiers (`Copied`/`ERROR`/`needs --resync`) | 31.35 | 35.46 | 1.13× slower |
 | `extract_oauth_url` | 177.92 | 41.80 | 4.26× faster |
 | `bisync_prefix_for` | 101.74 | 88.87 | 1.14× faster |
@@ -101,10 +102,10 @@ sync spends minutes in `rclone`.
 
 | Command | Runs | Rust median | Blood median | Max RSS (Rust / Blood) |
 | --- | ---: | ---: | ---: | ---: |
-| `version` | 200 | 1.884 ms | 1.746 ms | 2928 KB / 2172 KB |
-| `authorized` | 10 | 654.6 ms | 592.0 ms | ~61 MB / ~62 MB (rclone child) |
-| `about` | 10 | 604.5 ms | 566.6 ms | ~61 MB / ~62 MB (rclone child) |
-| `email` | 10 | 402.2 ms | 329.7 ms | ~62 MB / ~61 MB (rclone child) |
+| `version` | 200 | 0.607 ms | 0.472 ms | 2884 KB / 2212 KB |
+| `authorized` | 10 | 602.490 ms | 556.568 ms | ~61 MB / ~62 MB (rclone child) |
+| `about` | 10 | 552.055 ms | 533.834 ms | ~61 MB / ~62 MB (rclone child) |
+| `email` | 10 | 402.064 ms | 335.333 ms | ~62 MB / ~61 MB (rclone child) |
 
 `authorized`/`about`/`email` are dominated by the `rclone` subprocesses (2, 1
 and 2 calls respectively); both binaries invoke the same rclone commands, so

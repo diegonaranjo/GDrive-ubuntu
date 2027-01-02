@@ -1,0 +1,28 @@
+=== ['version'] (n=200)
+  rust  : median=   0.607 ms  mean=   0.626 ms  p95=   0.739 ms  min=   0.528 ms  max=   0.884 ms
+  blood : median=   0.472 ms  mean=   0.488 ms  p95=   0.584 ms  min=   0.410 ms  max=   0.719 ms
+  speedup(blood vs rust, median): 1.287x
+  rust  exit=0 stdout_len=18 stderr=''
+  blood exit=0 stdout_len=18 stderr=''
+  stdout_equal: True
+=== ['authorized'] (n=10)
+  rust  : median= 602.490 ms  mean= 622.433 ms  p95= 752.528 ms  min= 602.231 ms  max= 752.528 ms
+  blood : median= 556.568 ms  mean= 558.513 ms  p95= 584.351 ms  min= 543.494 ms  max= 584.351 ms
+  speedup(blood vs rust, median): 1.083x
+  rust  exit=0 stdout_len=5 stderr=''
+  blood exit=0 stdout_len=5 stderr=''
+  stdout_equal: True
+=== ['about'] (n=10)
+  rust  : median= 552.055 ms  mean=2550.146 ms  p95=11019.216 ms  min= 501.837 ms  max=11019.216 ms
+  blood : median= 533.834 ms  mean=1508.402 ms  p95=10004.481 ms  min= 501.445 ms  max=10004.481 ms
+  speedup(blood vs rust, median): 1.034x
+  rust  exit=0 stdout_len=131 stderr=''
+  blood exit=0 stdout_len=131 stderr=''
+  json_equal: True
+=== ['email'] (n=10)
+  rust  : median= 402.064 ms  mean= 522.246 ms  p95=1603.604 ms  min= 351.819 ms  max=1603.604 ms
+  blood : median= 335.333 ms  mean= 334.199 ms  p95= 345.803 ms  min= 311.864 ms  max= 345.803 ms
+  speedup(blood vs rust, median): 1.199x
+  rust  exit=1 stdout_len=0 stderr='could not read the account email'
+  blood exit=1 stdout_len=0 stderr='could not read the account email'
+  stdout_equal: True

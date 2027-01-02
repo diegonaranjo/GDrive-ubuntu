@@ -1,0 +1,14 @@
+### sizes
+562040 /media/diego/E/proyectos/GDrive/native/gdrive-core/target/release/gdrive-core
+641440 /media/diego/E/proyectos/GDrive-bld/gdrivebld
+641440 /home/diego/.local/bin/gdrive-core
+
+### CLI max RSS (KiB) via /usr/bin/time -f %M, 1 run each
+version rust maxRSS_KB=2884
+version blood maxRSS_KB=2212
+about rust maxRSS_KB=61328
+about blood maxRSS_KB=60612
+authorized rust maxRSS_KB=60476
+authorized blood maxRSS_KB=61532
+email rust maxRSS_KB=62612
+email blood maxRSS_KB=61004

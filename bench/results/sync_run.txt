@@ -1,0 +1,4 @@
+Sincronización completada
+real=491,586 user=46,765 sys=5,687
+EXIT=0
+DONE

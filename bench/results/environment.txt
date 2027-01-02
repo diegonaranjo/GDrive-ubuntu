@@ -1,0 +1,7 @@
+uname: Linux diegosn79pc 7.0.0-56-generic #56-Ubuntu SMP PREEMPT_DYNAMIC Mon Dec  7 15:38:14 UTC 2026 x86_64 GNU/Linux
+cpu: AMD Ryzen 7 7700 8-Core Processor
+nproc: 16
+blood: blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)
+rustc: rustc 1.93.1 (01f6ddf75 2026-02-11) (built from a source tarball)
+cargo: cargo 1.93.1 (083ac5135 2025-12-15) (built from a source tarball)
+rclone: rclone v1.74.3
