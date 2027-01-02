@@ -1,0 +1,15 @@
+[package]
+name = "gdrive-rs-bench"
+version = "0.1.0"
+edition = "2021"
+
+# The Rust original this port is compared against (sibling checkout).
+[dependencies]
+gdrive-core = { path = "../../GDrive/native/gdrive-core" }
+
+[[bin]]
+name = "gdrive-rs-bench"
+path = "rust_bench.rs"
+
+[profile.release]
+opt-level = 3

@@ -7,7 +7,7 @@ namespace gdrivebld
 test "cli_usage carries the usage line" {
     let u = cli_usage()
     assert u.contains("usage: gdrive-core")
-    assert u.contains("about|authorized|email|version")
+    assert u.contains("about|authorized|email|version|sync")
 }
 
 test "cli_usage carries the app version" {

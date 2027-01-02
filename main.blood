@@ -4,13 +4,15 @@ namespace gdrivebld
 // headless CLI over the `rclone` wrappers in `rclone.blood`. The Rust original
 // prints fixed English strings (it never loads the config, so there is no
 // localization here) and returns an `ExitCode`; this port returns the exit
-// code as `u8`. Subcommands: about/storage, authorized, email, version;
+// code as `u8`. Subcommands: about/storage, authorized, email, version, and
+// the `sync` extension (the Rust CLI has no sync because its daemon owns the
+// schedule; this port has no daemon, so the CLI exposes the engine directly);
 // anything else (including no args) prints usage to stderr and exits 1.
 
 /// The usage line printed to stderr for a missing or unknown subcommand,
-/// mirroring the `eprintln!` in `main.rs`.
+/// mirroring the `eprintln!` in `main.rs` plus the `sync` extension.
 pub fn cli_usage() -> str {
-    "usage: gdrive-core <about|authorized|email|version>\nversion: ${APP_VERSION}"
+    "usage: gdrive-core <about|authorized|email|version|sync>\nversion: ${APP_VERSION}"
 }
 
 /// Writes `s` plus a trailing newline to stdout (Rust's `println!("{}", s)`).
@@ -62,6 +64,35 @@ priv fn cmd_version() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     0
 }
 
+/// `sync`: runs the ported bisync engine once over every active pair, using
+/// the same `~/.config/gdrive/settings.json` and rclone config as the Rust app.
+/// It logs to the same `debug.log`/`activity.log`, updates `last_sync` (local
+/// `dd/MM/yyyy HH:mm`, like the daemon) and `last_sync_ok`, prints the outcome
+/// message and exits 0 only when every pair succeeded.
+priv fn cmd_sync() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let cfg = config_load_or_default()
+    let lang = cfg.language.clone()
+    let res: Result<SyncRun, GdriveError> = try { run_all(cfg)? }
+    match res {
+        .Ok(run) => {
+            let ok = run.outcome.ok
+            // `dd/MM/yyyy HH:mm`: local stamp format of `timestamp_activity`
+            // without the seconds, the same shape the daemon stores.
+            let ts = try { timestamp_activity()? } catch { e => "" }
+            let stamp = if std.text.len(ts) >= 16u64 { ts[0..16].clone() } else { ts.clone() }
+            cfg.last_sync = stamp
+            cfg.last_sync_ok = ok
+            let _ = try { config_save(cfg)? } catch { e => () }
+            out_line(run.outcome.message)?
+            if ok { 0 } else { 1 }
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln(error_message(e, lang))
+            1
+        },
+    }
+}
+
 /// The program entry: dispatch on the first argument; anything else (including
 /// no args) prints usage to stderr and exits 1, mirroring `main.rs`.
 pub fn main() -> u8 fails { std.sys.IoError } {
@@ -73,6 +104,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             "authorized" => cmd_authorized()?,
             "email" => cmd_email()?,
             "version" => cmd_version()?,
+            "sync" => cmd_sync()?,
             _ => {
                 std.sys.Stdio.eprintln(cli_usage())
                 1

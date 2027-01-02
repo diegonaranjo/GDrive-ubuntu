@@ -42,18 +42,97 @@ The CLI in `main.blood` covers gdrive-core's headless contract exactly.
 - **`append_line`** implemented as read + `write_atomic` (no append-mode file API).
 - **JSON-with-defaults config loading** via `std.json.Cursor` over the raw file.
 - **`u32`/`i32` → `u64`/`i64`**: Blood's integer widths are 64-bit.
+- **CLI `sync` extension**: the Rust CLI has no `sync` (its daemon owns the
+  schedule). This port has no daemon, so `gdrive-core sync` runs `run_all` once
+  — same `settings.json`, same rclone config, same logs, updating
+  `last_sync`/`last_sync_ok` like the daemon does. Exit 0 only when every pair
+  succeeded.
 
 ## Build / test / run
 
 ```bash
 blood check          # typecheck
-blood test           # 95 tests
-blood build          # -> ./gdrivebld
-./gdrivebld <about|authorized|email|version>
+blood test           # 95+ tests
+blood build --release --opt 3 -o gdrivebld   # -> ./gdrivebld
+./gdrivebld <about|authorized|email|version|sync>
 ```
 
 Environment variables: `GDRIVE_CONFIG_DIR` (config dir), `GDRIVE_REMOTE`
 (default remote, default `gdrive:`), `HOME`.
+
+The built binary can be installed as `~/.local/bin/gdrive-core`; it reads the
+same `~/.config/gdrive/settings.json` and rclone config as the Rust app, so no
+configuration change is needed.
+
+## Benchmarks
+
+Two harnesses measure the same operations with the same inputs: `bench.blood`
+(run with `blood bench --samples 15`) and `bench/rust_bench.rs` (a small
+Cargo binary depending on `native/gdrive-core`, run with `--release`).
+Medians of 3 runs × 15 samples, on an AMD Ryzen 7 7700 (Linux x86-64,
+Blood 0.0.30, rclone v1.74.3):
+
+### CPU microbenchmarks (ns per operation)
+
+| Operation | Rust `gdrive-core` | Blood `gdrivebld` | Blood vs Rust |
+| --- | ---: | ---: | ---: |
+| `parse_stats` (Transferred: label) | 79.24 | 69.61 | 1.14× faster |
+| `parse_stats` (`--stats-one-line`) | 186.73 | 159.0 | 1.17× faster |
+| `parse_speed` | 173.54 | 153.5 | 1.13× faster |
+| `parse_lsd_output` (20 folders) | 1087.95 | 1517.6 | 1.40× slower |
+| classifiers (`Copied`/`ERROR`/`needs --resync`) | 31.35 | 35.46 | 1.13× slower |
+| `extract_oauth_url` | 178.43 | 41.80 | 4.27× faster |
+| `bisync_prefix_for` | 101.74 | 88.87 | 1.14× faster |
+| `normalize_remote_path` | 47.17 | 57.62 | 1.22× slower |
+| `sibling_excludes` | 84.75 | 171.2 | 2.02× slower |
+| `conflict_resolution` | 1.76 | 0.19 | 9.3× faster |
+| `bwlimit_arg` | 90.89 | 150.3 | 1.65× slower |
+| `selective_includes` (mirror mode) | 2.34 | 70.37 | 30× slower |
+
+Notes: the two config-taking Blood functions (`bwlimit_arg`,
+`selective_includes`) take `Config` by value, so the measured cost includes a
+copy of the whole config (~60-70 ns, visible as the gap); the Rust
+`SyncEngine` methods borrow `&self`, and `selective_includes` in mirror mode
+short-circuits to an empty vector without touching the folder list. All these
+operations are in the tens-to-thousands of nanoseconds range while the real
+sync spends minutes in `rclone`.
+
+### CLI end-to-end (process spawn included)
+
+| Command | Runs | Rust median | Blood median | Max RSS (Rust / Blood) |
+| --- | ---: | ---: | ---: | ---: |
+| `version` | 200 | 1.884 ms | 1.746 ms | 2928 KB / 2172 KB |
+| `authorized` | 10 | 654.6 ms | 592.0 ms | ~61 MB / ~62 MB (rclone child) |
+| `about` | 10 | 604.5 ms | 566.6 ms | ~61 MB / ~62 MB (rclone child) |
+| `email` | 10 | 402.2 ms | 329.7 ms | ~62 MB / ~61 MB (rclone child) |
+
+`authorized`/`about`/`email` are dominated by the `rclone` subprocesses (2, 1
+and 2 calls respectively); both binaries invoke the same rclone commands, so
+the small differences are run-to-run noise (each command saw occasional 9–10 s
+network outliers on both sides). `about` JSON is semantically identical
+(`json_equal: true`); Blood preserves rclone's key order while Rust's
+`serde_json::Value` sorts keys alphabetically.
+
+### Binary size
+
+| Binary | Bytes |
+| --- | ---: |
+| Rust `gdrive-core` (release, stripped) | 562,040 |
+| Blood `gdrivebld` (`--release --opt 3`, `BLOOD_CPU=native`) | 641,440 (+14.1%) |
+
+### Real sync run
+
+One full incremental sync of the real pair (`gdrive:` ↔ `/NAS/googledrive`, ~54k
+files, same `settings.json`):
+
+| Engine | Wall | Result |
+| --- | ---: | --- |
+| Rust daemon (last run before the port) | 517 s (22:49:21 → 22:57:58) | `Sincronización completada`, 0 B transferred |
+| Blood `gdrive-core sync` | 491.6 s (23:09:04 → 23:17:16), user 46.8 s, sys 5.7 s | `Sincronización completada`, exit 0, 0 B transferred |
+
+Both runs are dominated by rclone/network I/O and are single samples, so the
+delta is not a performance claim: the point is that the Blood run is
+functionally identical (same logs, same `last_sync` update, same exit 0).
 
 ## Parity note
 

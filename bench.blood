@@ -1,0 +1,185 @@
+namespace gdrivebld
+
+// Pure-CPU microbenchmarks for the ported core paths.
+//
+// Run them with:
+//   blood bench --samples 7
+//
+// Every benchmark mirrors one benchmark in `bench/rust_bench.rs`, which runs
+// the equivalent Rust function from `native/gdrive-core` with the same input
+// and iteration methodology. Each step performs ONE core operation and folds
+// its result into an accumulator so the compiler cannot drop the call.
+
+/// `rclone lsd` fixture shared with the Rust harness: 20 folders, including
+/// names with spaces (the reason the parser skips 4 metadata columns).
+pub const LSD_FIXTURE: str = "           0 2026-12-08 11:16:36        -1 Digitar\n0 2026-08-03 16:04:11        -1 Google AI Studio\n0 2026-12-08 11:44:56        -1 Imagenes\n0 2026-08-03 16:04:11        -1 Musica\n0 2026-08-03 16:04:11        -1 Documentos\n0 2026-08-03 16:04:11        -1 Proyectos\n0 2026-08-03 16:04:11        -1 Fotos 2024\n0 2026-08-03 16:04:11        -1 Videos\n0 2026-08-03 16:04:11        -1 Backups\n0 2026-08-03 16:04:11        -1 Descargas\n0 2026-08-03 16:04:11        -1 Libros\n0 2026-08-03 16:04:11        -1 Trabajo\n0 2026-08-03 16:04:11        -1 Personal\n0 2026-08-03 16:04:11        -1 Shared with me\n0 2026-08-03 16:04:11        -1 Archivo 2023\n0 2026-08-03 16:04:11        -1 Archivo 2024\n0 2026-08-03 16:04:11        -1 Archivo 2025\n0 2026-08-03 16:04:11        -1 Temp\n0 2026-08-03 16:04:11        -1 Notas\n0 2026-08-03 16:04:11        -1 Varios\n"
+
+/// Config literal for the pure command-building benchmarks (no Env access).
+/// Same values the Rust harness puts on `Config::default()`.
+priv fn bench_config() -> Config {
+    Config {
+        sync_dir: "/NAS/googledrive",
+        sync_pairs: Vec.new(),
+        sync_interval: "15min",
+        watch_changes: false,
+        paused: false,
+        bandwidth_limit: "1M",
+        download_limit: "",
+        upload_limit: "500k",
+        selected_folders: ["Digitar", "Musica", "Imagenes"],
+        excluded_patterns: ["*.tmp", "*.swp", ".DS_Store", "Thumbs.db", "~$*", "**/node_modules/**", "**/venv/**", "**/.venv/**", "**/__pycache__/**", "**/target/**"],
+        sync_mode: "mirror",
+        notifications_enabled: true,
+        launch_on_startup: true,
+        show_in_file_manager: true,
+        proxy_enabled: false,
+        proxy_url: "",
+        encryption_enabled: false,
+        logging_enabled: true,
+        log_level: "info",
+        log_rotate: true,
+        log_max_size_mb: 10,
+        log_max_files: 5,
+        conflict_action: "newer",
+        remove_empty_dirs: false,
+        skip_hidden: true,
+        num_threads: 8,
+        language: "es",
+        window_width: 1000,
+        window_height: 700,
+        last_sync: "",
+        last_sync_ok: false,
+    }
+}
+
+/// `rclone_parsers::parse_stats` on the labelled `Transferred:` format.
+pub fn bench_parse_stats_label(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let r = parse_stats("2026-07-06 12:00:01 INFO : Transferred: 123 / 456, 25%")
+        if r is .Some(p) { acc = acc.wrapping_add(p.0 + p.1) }
+    }
+    acc
+}
+
+/// `rclone_parsers::parse_stats` on the real `--stats-one-line -v` format
+/// with mixed units (`MiB` vs `GiB`).
+pub fn bench_parse_stats_one_line(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let r = parse_stats("2026-09-30 22:05:21 INFO  :   512 MiB / 2 GiB, 25%, 12.3 MiB/s, ETA 10s")
+        if r is .Some(p) { acc = acc.wrapping_add(p.0 + p.1) }
+    }
+    acc
+}
+
+/// `rclone_parsers::parse_speed` on the real one-line stats suffix.
+pub fn bench_parse_speed(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let r = parse_speed("2026-09-30 22:05:21 INFO  :   512 MiB / 2 GiB, 25%, 12.3 MiB/s, ETA 10s")
+        if r is .Some(sp) { acc = acc.wrapping_add(std.text.len(sp)) }
+    }
+    acc
+}
+
+/// `rclone_parsers::parse_lsd_output` over the 20-folder fixture.
+pub fn bench_parse_lsd_output(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let names = parse_lsd_output(LSD_FIXTURE)
+        acc = acc.wrapping_add(names.len())
+    }
+    acc
+}
+
+/// `rclone_parsers::is_file_action_line` + `is_error_line` + `needs_resync`
+/// over representative log lines (one combined classifier pass per step).
+pub fn bench_classifiers(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let a = is_file_action_line("2026-12-08 11:45:20 INFO  : photo.jpg: Copied (new)")
+        let e = is_error_line("2026-12-08 11:45:23 ERROR : photo.jpg: Failed to copy")
+        let r = needs_resync("Bisync aborted. Must run --resync to recover.")
+        if a { acc = acc.wrapping_add(1) }
+        if e { acc = acc.wrapping_add(1) }
+        if r { acc = acc.wrapping_add(1) }
+    }
+    acc
+}
+
+/// `rclone_parsers::extract_oauth_url` on a real rclone notice line.
+pub fn bench_extract_oauth_url(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let r = extract_oauth_url("2026-12-08 12:00:00 NOTICE: Please go to http://127.0.0.1:53682/auth?state=abc123xyz")
+        if r is .Some(u) { acc = acc.wrapping_add(std.text.len(u)) }
+    }
+    acc
+}
+
+/// `sync::bisync_prefix_for` for the real pair.
+pub fn bench_bisync_prefix(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let p = bisync_prefix_for("gdrive:", "/NAS/googledrive")
+        acc = acc.wrapping_add(std.text.len(p))
+    }
+    acc
+}
+
+/// `sync::normalize_remote_path` for a bare subpath.
+pub fn bench_normalize_remote_path(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let p = normalize_remote_path("gdrive:", "Photos/2024")
+        acc = acc.wrapping_add(std.text.len(p))
+    }
+    acc
+}
+
+/// `sync::sibling_excludes` for the primary pair with two child pairs.
+pub fn bench_sibling_excludes(mut b: std.perf.Bencher) -> u64 {
+    let all: Vec<str> = ["gdrive:", "gdrive:Photos", "gdrive:Music"]
+    let acc: u64 = 0
+    while b.step() {
+        let ex = sibling_excludes("gdrive:", all.clone())
+        acc = acc.wrapping_add(ex.len())
+    }
+    acc
+}
+
+/// `sync::conflict_resolution` over a valid conflict action.
+pub fn bench_conflict_resolution(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        let s = conflict_resolution("newer")
+        acc = acc.wrapping_add(std.text.len(s))
+    }
+    acc
+}
+
+/// `sync::bwlimit_arg` over the three configured limits: parses each and
+/// returns the strictest (`500k`).
+pub fn bench_bwlimit_arg(mut b: std.perf.Bencher) -> u64 {
+    let cfg = bench_config()
+    let acc: u64 = 0
+    while b.step() {
+        match bwlimit_arg(cfg.clone()) {
+            .Some(v) => { acc = acc.wrapping_add(std.text.len(v)) },
+            .None => { acc = acc.wrapping_add(1) },
+        }
+    }
+    acc
+}
+
+/// `sync::selective_includes` over three selected folders.
+pub fn bench_selective_includes(mut b: std.perf.Bencher) -> u64 {
+    let cfg = bench_config()
+    let acc: u64 = 0
+    while b.step() {
+        let inc = selective_includes(cfg.clone())
+        acc = acc.wrapping_add(inc.len())
+    }
+    acc
+}
